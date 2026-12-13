@@ -1,0 +1,336 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ==========================================
+// ENUMS (PHASE 1)
+// ==========================================
+
+enum LedgerAccountType {
+  ASSET
+  LIABILITY
+  INCOME
+  EXPENSE
+  EQUITY
+}
+
+enum BankAccountType {
+  SAVINGS
+  SALARY
+  CURRENT
+  CASH
+  WALLET
+}
+
+enum CategoryKind {
+  INCOME
+  EXPENSE
+  SYSTEM
+}
+
+enum TransactionKind {
+  INCOME
+  EXPENSE
+  TRANSFER
+  REFUND
+  OPENING_BALANCE
+  ADJUSTMENT
+  REVERSAL
+}
+
+enum LineDirection {
+  DEBIT
+  CREDIT
+}
+
+enum SavingsAllocationDirection {
+  ALLOCATE
+  RELEASE
+}
+
+enum IdempotencyStatus {
+  IN_PROGRESS
+  COMPLETED
+}
+
+// ==========================================
+// 1. IDENTITY & SESSIONS
+// ==========================================
+
+model User {
+  id           String    @id @default(uuid()) @db.Uuid
+  email        String    @unique @db.VarChar(255)
+  passwordHash String    @db.VarChar(255)
+  fullName     String    @db.VarChar(120)
+  currency     String    @default("INR") @db.VarChar(3)
+  timezone     String    @default("Asia/Kolkata") @db.VarChar(64)
+  createdAt    DateTime  @default(now()) @db.Timestamptz(3)
+  updatedAt    DateTime  @updatedAt @db.Timestamptz(3)
+
+  sessions               Session[]
+  refreshTokenHistories  RefreshTokenHistory[]
+  ledgerAccounts         LedgerAccount[]
+  bankAccounts           BankAccount[]
+  savingsGoals           SavingsGoal[]
+  savingsGoalAllocations SavingsGoalAllocation[]
+  categories             Category[]
+  journalEntries         JournalEntry[]
+  journalLines           JournalLine[]
+  idempotencyRecords     IdempotencyRecord[]
+  auditLogs              AuditLog[]
+}
+
+model Session {
+  id               String    @id @default(uuid()) @db.Uuid
+  userId           String    @db.Uuid
+  refreshTokenHash String    @unique @db.VarChar(128)
+  deviceName       String?   @db.VarChar(120)
+  devicePlatform   String?   @db.VarChar(32)
+  userAgent        String?   @db.VarChar(255)
+  lastUsedAt       DateTime  @default(now()) @db.Timestamptz(3)
+  expiresAt        DateTime  @db.Timestamptz(3)
+  revokedAt        DateTime? @db.Timestamptz(3)
+  revokedReason    String?   @db.VarChar(64)
+  createdAt        DateTime  @default(now()) @db.Timestamptz(3)
+
+  user          User                  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokenHistory  RefreshTokenHistory[]
+
+  @@unique([userId, id])
+  @@index([userId, revokedAt])
+  @@index([expiresAt])
+}
+
+model RefreshTokenHistory {
+  id        String   @id @default(uuid()) @db.Uuid
+  userId    String   @db.Uuid
+  sessionId String   @db.Uuid
+  tokenHash String   @unique @db.VarChar(128)
+  rotatedAt DateTime @default(now()) @db.Timestamptz(3)
+
+  user    User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  session Session @relation(fields: [userId, sessionId], references: [userId, id], onDelete: Cascade)
+
+  @@index([sessionId])
+  @@index([userId, rotatedAt])
+}
+
+// ==========================================
+// 2. CORE DOUBLE-ENTRY LEDGER
+// ==========================================
+
+model LedgerAccount {
+  id                 String            @id @default(uuid()) @db.Uuid
+  userId             String            @db.Uuid
+  name               String            @db.VarChar(120)
+  type               LedgerAccountType
+  isSystem           Boolean           @default(false)
+  systemCode         String?           @db.VarChar(64)
+  isArchived         Boolean           @default(false)
+  cachedBalancePaise BigInt            @default(0)
+  createdAt          DateTime          @default(now()) @db.Timestamptz(3)
+  updatedAt          DateTime          @updatedAt @db.Timestamptz(3)
+
+  user         User          @relation(fields: [userId], references: [id], onDelete: Restrict)
+  bankAccount  BankAccount?
+  category     Category?
+  journalLines JournalLine[]
+
+  @@unique([userId, id])
+  @@unique([userId, systemCode])
+  @@index([userId, type, isArchived])
+}
+
+model JournalEntry {
+  id                String          @id @default(uuid()) @db.Uuid
+  userId            String          @db.Uuid
+  kind              TransactionKind
+  occurredAt        DateTime        @db.Timestamptz(3)
+  postedDateIst     DateTime        @db.Date
+  description       String          @db.VarChar(255)
+  merchant          String?         @db.VarChar(120)
+  notes             String?         @db.Text
+  referenceNumber   String?         @db.VarChar(64)
+  adjustmentReason  String?         @db.VarChar(255)
+  idempotencyKey    String?         @db.VarChar(128)
+  reversesEntryId   String?         @unique @db.Uuid
+  linkedRefundForId String?         @db.Uuid
+  createdAt         DateTime        @default(now()) @db.Timestamptz(3)
+
+  user            User               @relation(fields: [userId], references: [id], onDelete: Restrict)
+  reversesEntry   JournalEntry?      @relation("EntryReversal", fields: [userId, reversesEntryId], references: [userId, id], onDelete: Restrict)
+  reversedBy      JournalEntry?      @relation("EntryReversal")
+  linkedRefundFor JournalEntry?      @relation("RefundLink", fields: [userId, linkedRefundForId], references: [userId, id], onDelete: Restrict)
+  refunds         JournalEntry[]     @relation("RefundLink")
+  lines           JournalLine[]
+  idempotencyRec  IdempotencyRecord?
+
+  @@unique([userId, id])
+  @@unique([userId, idempotencyKey])
+  @@unique([userId, reversesEntryId])
+  @@index([userId, postedDateIst(sort: Desc), createdAt(sort: Desc)])
+  @@index([userId, kind])
+  @@index([userId, linkedRefundForId])
+}
+
+model JournalLine {
+  id              String        @id @default(uuid()) @db.Uuid
+  userId          String        @db.Uuid
+  journalEntryId  String        @db.Uuid
+  ledgerAccountId String        @db.Uuid
+  direction       LineDirection
+  amountPaise     BigInt
+  createdAt       DateTime      @default(now()) @db.Timestamptz(3)
+
+  user          User          @relation(fields: [userId], references: [id], onDelete: Restrict)
+  journalEntry  JournalEntry  @relation(fields: [userId, journalEntryId], references: [userId, id], onDelete: Restrict)
+  ledgerAccount LedgerAccount @relation(fields: [userId, ledgerAccountId], references: [userId, id], onDelete: Restrict)
+
+  @@unique([userId, id])
+  @@index([userId, ledgerAccountId, createdAt])
+  @@index([userId, journalEntryId])
+}
+
+// ==========================================
+// 3. BANK, CASH & WALLET ACCOUNTS
+// ==========================================
+
+model BankAccount {
+  id                String          @id @default(uuid()) @db.Uuid
+  userId            String          @db.Uuid
+  ledgerAccountId   String          @unique @db.Uuid
+  accountType       BankAccountType
+  bankName          String          @db.VarChar(100)
+  nickname          String          @db.VarChar(100)
+  last4             String?         @db.VarChar(4)
+  openingDate       DateTime        @db.Date
+  currency          String          @default("INR") @db.VarChar(3)
+  isDefault         Boolean         @default(false)
+  includeInNetWorth Boolean         @default(true)
+  isArchived        Boolean         @default(false)
+  createdAt         DateTime        @default(now()) @db.Timestamptz(3)
+  updatedAt         DateTime        @updatedAt @db.Timestamptz(3)
+
+  user                   User                    @relation(fields: [userId], references: [id], onDelete: Restrict)
+  ledgerAccount          LedgerAccount           @relation(fields: [userId, ledgerAccountId], references: [userId, id], onDelete: Restrict)
+  linkedSavingsGoals     SavingsGoal[]
+  savingsGoalAllocations SavingsGoalAllocation[]
+
+  @@unique([userId, id])
+  @@unique([userId, ledgerAccountId])
+  @@index([userId, isArchived])
+}
+
+// ==========================================
+// 4. VIRTUAL SAVINGS GOALS (NON-ASSET ENVELOPES)
+// ==========================================
+
+model SavingsGoal {
+  id              String    @id @default(uuid()) @db.Uuid
+  userId          String    @db.Uuid
+  name            String    @db.VarChar(120)
+  targetAmountPaise BigInt
+  targetDate      DateTime? @db.Date
+  description     String?   @db.VarChar(255)
+  linkedAccountId String?   @db.Uuid
+  isArchived      Boolean   @default(false)
+  createdAt       DateTime  @default(now()) @db.Timestamptz(3)
+  updatedAt       DateTime  @updatedAt @db.Timestamptz(3)
+
+  user          User                    @relation(fields: [userId], references: [id], onDelete: Restrict)
+  linkedAccount BankAccount?            @relation(fields: [userId, linkedAccountId], references: [userId, id], onDelete: Restrict)
+  allocations   SavingsGoalAllocation[]
+
+  @@unique([userId, id])
+  @@index([userId, isArchived])
+}
+
+model SavingsGoalAllocation {
+  id             String                     @id @default(uuid()) @db.Uuid
+  userId         String                     @db.Uuid
+  savingsGoalId  String                     @db.Uuid
+  bankAccountId  String?                    @db.Uuid
+  direction      SavingsAllocationDirection
+  amountPaise    BigInt
+  note           String?                    @db.VarChar(255)
+  occurredAt     DateTime                   @default(now()) @db.Timestamptz(3)
+  createdAt      DateTime                   @default(now()) @db.Timestamptz(3)
+
+  user        User         @relation(fields: [userId], references: [id], onDelete: Restrict)
+  savingsGoal SavingsGoal  @relation(fields: [userId, savingsGoalId], references: [userId, id], onDelete: Restrict)
+  bankAccount BankAccount? @relation(fields: [userId, bankAccountId], references: [userId, id], onDelete: Restrict)
+
+  @@unique([userId, id])
+  @@index([userId, savingsGoalId, createdAt])
+}
+
+// ==========================================
+// 5. CATEGORIES
+// ==========================================
+
+model Category {
+  id              String       @id @default(uuid()) @db.Uuid
+  userId          String       @db.Uuid
+  ledgerAccountId String       @unique @db.Uuid
+  name            String       @db.VarChar(80)
+  kind            CategoryKind
+  icon            String?      @db.VarChar(40)
+  colorHex        String?      @db.VarChar(7)
+  isSystem        Boolean      @default(false)
+  isArchived      Boolean      @default(false)
+  createdAt       DateTime     @default(now()) @db.Timestamptz(3)
+  updatedAt       DateTime     @updatedAt @db.Timestamptz(3)
+
+  user          User          @relation(fields: [userId], references: [id], onDelete: Restrict)
+  ledgerAccount LedgerAccount @relation(fields: [userId, ledgerAccountId], references: [userId, id], onDelete: Restrict)
+
+  @@unique([userId, id])
+  @@unique([userId, ledgerAccountId])
+  @@unique([userId, name, kind])
+  @@index([userId, kind, isArchived])
+}
+
+// ==========================================
+// 6. IDEMPOTENCY & AUDIT LOG
+// ==========================================
+
+model IdempotencyRecord {
+  id               String            @id @default(uuid()) @db.Uuid
+  userId           String            @db.Uuid
+  key              String            @db.VarChar(128)
+  method           String            @db.VarChar(10)
+  path             String            @db.VarChar(160)
+  requestHash      String            @db.VarChar(64)
+  status           IdempotencyStatus @default(IN_PROGRESS)
+  responseStatus   Int?
+  responseBodyJson Json?
+  journalEntryId   String?           @unique @db.Uuid
+  createdAt        DateTime          @default(now()) @db.Timestamptz(3)
+  expiresAt        DateTime          @db.Timestamptz(3)
+
+  user         User          @relation(fields: [userId], references: [id], onDelete: Restrict)
+  journalEntry JournalEntry? @relation(fields: [userId, journalEntryId], references: [userId, id], onDelete: Restrict)
+
+  @@unique([userId, key])
+  @@unique([userId, journalEntryId])
+  @@index([expiresAt])
+}
+
+model AuditLog {
+  id         String   @id @default(uuid()) @db.Uuid
+  userId     String   @db.Uuid
+  action     String   @db.VarChar(64)
+  entityType String   @db.VarChar(64)
+  entityId   String?  @db.Uuid
+  reason     String?  @db.VarChar(255)
+  metadata   Json?
+  createdAt  DateTime @default(now()) @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  @@index([userId, createdAt(sort: Desc)])
+}

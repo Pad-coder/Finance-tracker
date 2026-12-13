@@ -1,0 +1,119 @@
+import type { PrismaClient } from "@prisma/client";
+import cors from "cors";
+import express, { type Express } from "express";
+import helmet from "helmet";
+import type { AppEnv } from "./config/env.js";
+import { createLogger } from "./config/logger.js";
+import { createRequireAuth } from "./middleware/auth.js";
+import { createErrorHandler } from "./middleware/error-handler.js";
+import { AccountsController } from "./modules/accounts/accounts.controller.js";
+import { createAccountsRouter } from "./modules/accounts/accounts.routes.js";
+import { AccountsService } from "./modules/accounts/accounts.service.js";
+import { AuthController } from "./modules/auth/auth.controller.js";
+import { AuthRepository } from "./modules/auth/auth.repository.js";
+import { createAuthRouter } from "./modules/auth/auth.routes.js";
+import { AuthService } from "./modules/auth/auth.service.js";
+import { CategoriesController } from "./modules/categories/categories.controller.js";
+import { createCategoriesRouter } from "./modules/categories/categories.routes.js";
+import { CategoriesService } from "./modules/categories/categories.service.js";
+import { LedgerController } from "./modules/ledger/ledger.controller.js";
+import { LedgerRepository } from "./modules/ledger/ledger.repository.js";
+import { createLedgerRouter, createTransactionRouter } from "./modules/ledger/ledger.routes.js";
+import { LedgerService } from "./modules/ledger/ledger.service.js";
+import { SavingsGoalsController } from "./modules/savings-goals/savings-goals.controller.js";
+import { createSavingsGoalsRouter } from "./modules/savings-goals/savings-goals.routes.js";
+import { SavingsGoalsService } from "./modules/savings-goals/savings-goals.service.js";
+
+export interface AppOptions {
+  prisma: PrismaClient;
+  env: AppEnv;
+  authRateLimitMax?: number;
+}
+
+export function createApp(options: AppOptions): Express {
+  const { prisma, env } = options;
+  const logger = createLogger(env.NODE_ENV);
+  const app = express();
+
+  app.disable("x-powered-by");
+  app.use(helmet());
+
+  const allowedOrigins = env.CORS_ALLOWED_ORIGINS.split(",")
+    .map((o) => o.trim())
+    .filter(Boolean);
+
+  app.use(
+    cors({
+      origin: (origin, callback) => {
+        // Mobile native requests often have no Origin header
+        if (!origin || allowedOrigins.includes(origin)) {
+          callback(null, true);
+          return;
+        }
+        callback(null, false);
+      },
+      credentials: false,
+    }),
+  );
+
+  app.use(express.json({ limit: "100kb" }));
+
+  // Public health check
+  app.get("/health", async (_req, res) => {
+    await prisma.$queryRaw`SELECT 1`;
+    res.status(200).json({
+      success: true,
+      data: {
+        status: "ok",
+        database: "connected",
+        timestamp: new Date().toISOString(),
+      },
+    });
+  });
+
+  // Composition root
+  const requireAuth = createRequireAuth(prisma, env.JWT_ACCESS_SECRET);
+
+  const authRepo = new AuthRepository(prisma);
+  const authService = new AuthService(authRepo, {
+    jwtAccessSecret: env.JWT_ACCESS_SECRET,
+    jwtAccessTtlSeconds: env.JWT_ACCESS_TTL_SECONDS,
+    refreshTokenTtlDays: env.REFRESH_TOKEN_TTL_DAYS,
+  });
+  const authController = new AuthController(authService);
+
+  const ledgerRepo = new LedgerRepository(prisma);
+  const ledgerService = new LedgerService(prisma, ledgerRepo);
+  const ledgerController = new LedgerController(ledgerService);
+
+  const accountsService = new AccountsService(prisma, ledgerService);
+  const accountsController = new AccountsController(accountsService);
+
+  const categoriesService = new CategoriesService(prisma);
+  const categoriesController = new CategoriesController(categoriesService);
+
+  const savingsGoalsService = new SavingsGoalsService(prisma);
+  const savingsGoalsController = new SavingsGoalsController(savingsGoalsService);
+
+  app.use("/api/v1/auth", createAuthRouter(authController, requireAuth, options.authRateLimitMax));
+  app.use("/api/v1/accounts", createAccountsRouter(accountsController, requireAuth));
+  app.use("/api/v1/categories", createCategoriesRouter(categoriesController, requireAuth));
+  app.use("/api/v1/savings-goals", createSavingsGoalsRouter(savingsGoalsController, requireAuth));
+  app.use("/api/v1/transactions", createTransactionRouter(ledgerController, requireAuth));
+  app.use("/api/v1/ledger", createLedgerRouter(ledgerController, requireAuth));
+
+  // 404 fallback
+  app.use((_req, res) => {
+    res.status(404).json({
+      success: false,
+      error: {
+        code: "ROUTE_NOT_FOUND",
+        message: "Endpoint not found.",
+      },
+    });
+  });
+
+  app.use(createErrorHandler(logger));
+
+  return app;
+}

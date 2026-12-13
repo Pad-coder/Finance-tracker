@@ -1,4 +1,4 @@
-import type { LedgerAccountType, LineDirection, TransactionKind } from "@prisma/client";
+import type { LedgerAccountType, LineDirection, Prisma, TransactionKind } from "@prisma/client";
 
 export interface JournalLineInput {
   ledgerAccountId: string;
@@ -84,3 +84,13 @@ export function computeNaturalDelta(
   }
   return direction === "CREDIT" ? amountPaise : -amountPaise;
 }
+
+export type ReversalSideEffectHandler = (
+  tx: Prisma.TransactionClient,
+  params: {
+    userId: string;
+    originalEntryId: string;
+    originalKind: TransactionKind;
+    reversalEntryId: string;
+  },
+) => Promise<void>;

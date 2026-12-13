@@ -16,6 +16,10 @@ import { AuthService } from "./modules/auth/auth.service.js";
 import { CategoriesController } from "./modules/categories/categories.controller.js";
 import { createCategoriesRouter } from "./modules/categories/categories.routes.js";
 import { CategoriesService } from "./modules/categories/categories.service.js";
+import { CreditCardsController } from "./modules/credit-cards/credit-cards.controller.js";
+import { CreditCardsRepository } from "./modules/credit-cards/credit-cards.repository.js";
+import { createCreditCardsRouter } from "./modules/credit-cards/credit-cards.routes.js";
+import { CreditCardsService } from "./modules/credit-cards/credit-cards.service.js";
 import { LedgerController } from "./modules/ledger/ledger.controller.js";
 import { LedgerRepository } from "./modules/ledger/ledger.repository.js";
 import { createLedgerRouter, createTransactionRouter } from "./modules/ledger/ledger.routes.js";
@@ -95,8 +99,17 @@ export function createApp(options: AppOptions): Express {
   const savingsGoalsService = new SavingsGoalsService(prisma);
   const savingsGoalsController = new SavingsGoalsController(savingsGoalsService);
 
+  const creditCardsRepo = new CreditCardsRepository(prisma);
+  const creditCardsService = new CreditCardsService(prisma, creditCardsRepo, ledgerService);
+  const creditCardsController = new CreditCardsController(creditCardsService);
+
+  ledgerService.registerReversalSideEffectHandler(async (tx, params) => {
+    await creditCardsService.handleEntryReversalInTx(tx, params);
+  });
+
   app.use("/api/v1/auth", createAuthRouter(authController, requireAuth, options.authRateLimitMax));
   app.use("/api/v1/accounts", createAccountsRouter(accountsController, requireAuth));
+  app.use("/api/v1/credit-cards", createCreditCardsRouter(creditCardsController, requireAuth));
   app.use("/api/v1/categories", createCategoriesRouter(categoriesController, requireAuth));
   app.use("/api/v1/savings-goals", createSavingsGoalsRouter(savingsGoalsController, requireAuth));
   app.use("/api/v1/transactions", createTransactionRouter(ledgerController, requireAuth));

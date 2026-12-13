@@ -37,9 +37,31 @@ enum TransactionKind {
   EXPENSE
   TRANSFER
   REFUND
+  CC_PAYMENT
   OPENING_BALANCE
   ADJUSTMENT
   REVERSAL
+}
+
+enum CardNetwork {
+  VISA
+  MASTERCARD
+  RUPAY
+  AMEX
+  DINERS
+  OTHER
+}
+
+enum StatementStatus {
+  GENERATED
+  PARTIALLY_PAID
+  PAID
+  OVERDUE
+}
+
+enum StatementAllocationKind {
+  DIRECT
+  ROLLOVER_SETTLEMENT
 }
 
 enum LineDirection {
@@ -75,6 +97,11 @@ model User {
   refreshTokenHistories  RefreshTokenHistory[]
   ledgerAccounts         LedgerAccount[]
   bankAccounts           BankAccount[]
+  creditCards            CreditCard[]
+  creditCardStatements   CreditCardStatement[]
+  statementLines         CreditCardStatementLine[]
+  paymentAllocations     StatementPaymentAllocation[]
+  creditAllocations      StatementCreditAllocation[]
   savingsGoals           SavingsGoal[]
   savingsGoalAllocations SavingsGoalAllocation[]
   categories             Category[]
@@ -137,6 +164,7 @@ model LedgerAccount {
 
   user         User          @relation(fields: [userId], references: [id], onDelete: Restrict)
   bankAccount  BankAccount?
+  creditCard   CreditCard?
   category     Category?
   journalLines JournalLine[]
 
@@ -166,8 +194,12 @@ model JournalEntry {
   reversedBy      JournalEntry?      @relation("EntryReversal")
   linkedRefundFor JournalEntry?      @relation("RefundLink", fields: [userId, linkedRefundForId], references: [userId, id], onDelete: Restrict)
   refunds         JournalEntry[]     @relation("RefundLink")
-  lines           JournalLine[]
-  idempotencyRec  IdempotencyRecord?
+  lines                 JournalLine[]
+  idempotencyRec        IdempotencyRecord?
+  paymentAllocations    StatementPaymentAllocation[] @relation("PaymentEntryAllocations")
+  reversedPayAllocs     StatementPaymentAllocation[] @relation("ReversalEntryPayAllocs")
+  creditAllocations     StatementCreditAllocation[]  @relation("CreditEntryAllocations")
+  reversedCreditAllocs  StatementCreditAllocation[]  @relation("ReversalEntryCreditAllocs")
 
   @@unique([userId, id])
   @@unique([userId, idempotencyKey])
@@ -186,9 +218,10 @@ model JournalLine {
   amountPaise     BigInt
   createdAt       DateTime      @default(now()) @db.Timestamptz(3)
 
-  user          User          @relation(fields: [userId], references: [id], onDelete: Restrict)
-  journalEntry  JournalEntry  @relation(fields: [userId, journalEntryId], references: [userId, id], onDelete: Restrict)
-  ledgerAccount LedgerAccount @relation(fields: [userId, ledgerAccountId], references: [userId, id], onDelete: Restrict)
+  user          User                     @relation(fields: [userId], references: [id], onDelete: Restrict)
+  journalEntry  JournalEntry             @relation(fields: [userId, journalEntryId], references: [userId, id], onDelete: Restrict)
+  ledgerAccount LedgerAccount            @relation(fields: [userId, ledgerAccountId], references: [userId, id], onDelete: Restrict)
+  statementLine CreditCardStatementLine?
 
   @@unique([userId, id])
   @@index([userId, ledgerAccountId, createdAt])
@@ -333,4 +366,129 @@ model AuditLog {
   user User @relation(fields: [userId], references: [id], onDelete: Restrict)
 
   @@index([userId, createdAt(sort: Desc)])
+}
+
+
+// ==========================================
+// 7. CREDIT CARDS & BILLING STATEMENTS (PHASE 2)
+// ==========================================
+
+model CreditCard {
+  id                String      @id @default(uuid()) @db.Uuid
+  userId            String      @db.Uuid
+  ledgerAccountId   String      @unique @db.Uuid
+  issuerBank        String      @db.VarChar(100)
+  cardName          String      @db.VarChar(100)
+  last4             String      @db.VarChar(4)
+  network           CardNetwork @default(VISA)
+  currency          String      @default("INR") @db.VarChar(3)
+  colorHex          String?     @db.VarChar(7)
+  creditLimitPaise  BigInt
+  statementCycleDay Int // 1..31, or 99 = last day of month
+  gracePeriodDays   Int         @default(20)
+  minDuePercentBps  Int         @default(500) // 500 bps = 5.00%
+  minDueFloorPaise  BigInt      @default(20000) // ₹200.00
+  openingDate       DateTime    @db.Date
+  isArchived        Boolean     @default(false)
+  createdAt         DateTime    @default(now()) @db.Timestamptz(3)
+  updatedAt         DateTime    @updatedAt @db.Timestamptz(3)
+
+  user          User                  @relation(fields: [userId], references: [id], onDelete: Restrict)
+  ledgerAccount LedgerAccount         @relation(fields: [userId, ledgerAccountId], references: [userId, id], onDelete: Restrict)
+  statements    CreditCardStatement[]
+
+  @@unique([userId, id])
+  @@unique([userId, ledgerAccountId])
+  @@index([userId, isArchived])
+}
+
+model CreditCardStatement {
+  id                     String          @id @default(uuid()) @db.Uuid
+  userId                 String          @db.Uuid
+  creditCardId           String          @db.Uuid
+  cycleStartDate         DateTime        @db.Date
+  cycleEndDate           DateTime        @db.Date
+  dueDate                DateTime        @db.Date
+  openingBalancePaise    BigInt          @default(0)
+  debitsPaise            BigInt          @default(0)
+  creditsPaise           BigInt          @default(0)
+  paymentsWithinCyclePaise BigInt        @default(0)
+  closingBalancePaise    BigInt          @default(0)
+  minimumDuePaise        BigInt          @default(0)
+  paymentsAppliedPaise   BigInt          @default(0)
+  creditsAppliedPaise    BigInt          @default(0)
+  status                 StatementStatus @default(GENERATED)
+  generatedAt            DateTime        @default(now()) @db.Timestamptz(3)
+  paidAt                 DateTime?       @db.Timestamptz(3)
+  createdAt              DateTime        @default(now()) @db.Timestamptz(3)
+  updatedAt              DateTime        @updatedAt @db.Timestamptz(3)
+
+  user               User                         @relation(fields: [userId], references: [id], onDelete: Restrict)
+  creditCard         CreditCard                   @relation(fields: [userId, creditCardId], references: [userId, id], onDelete: Restrict)
+  statementLines     CreditCardStatementLine[]
+  paymentAllocations StatementPaymentAllocation[]
+  creditAllocations  StatementCreditAllocation[]
+
+  @@unique([userId, id])
+  @@unique([creditCardId, cycleEndDate])
+  @@index([userId, creditCardId, cycleEndDate(sort: Desc)])
+  @@index([userId, status, dueDate])
+}
+
+model CreditCardStatementLine {
+  id            String   @id @default(uuid()) @db.Uuid
+  userId        String   @db.Uuid
+  statementId   String   @db.Uuid
+  journalLineId String   @unique @db.Uuid
+  createdAt     DateTime @default(now()) @db.Timestamptz(3)
+
+  user        User                @relation(fields: [userId], references: [id], onDelete: Restrict)
+  statement   CreditCardStatement @relation(fields: [userId, statementId], references: [userId, id], onDelete: Restrict)
+  journalLine JournalLine         @relation(fields: [userId, journalLineId], references: [userId, id], onDelete: Restrict)
+
+  @@unique([userId, id])
+  @@unique([userId, journalLineId])
+  @@index([userId, statementId])
+}
+
+model StatementPaymentAllocation {
+  id                String                  @id @default(uuid()) @db.Uuid
+  userId            String                  @db.Uuid
+  statementId       String                  @db.Uuid
+  journalEntryId    String                  @db.Uuid
+  allocationKind    StatementAllocationKind @default(DIRECT)
+  amountPaise       BigInt
+  reversedByEntryId String?                 @db.Uuid
+  createdAt         DateTime                @default(now()) @db.Timestamptz(3)
+
+  user          User                @relation(fields: [userId], references: [id], onDelete: Restrict)
+  statement     CreditCardStatement @relation(fields: [userId, statementId], references: [userId, id], onDelete: Restrict)
+  journalEntry  JournalEntry        @relation("PaymentEntryAllocations", fields: [userId, journalEntryId], references: [userId, id], onDelete: Restrict)
+  reversedBy    JournalEntry?       @relation("ReversalEntryPayAllocs", fields: [userId, reversedByEntryId], references: [userId, id], onDelete: Restrict)
+
+  @@unique([userId, id])
+  @@index([userId, statementId])
+  @@index([userId, journalEntryId])
+  @@index([userId, reversedByEntryId])
+}
+
+model StatementCreditAllocation {
+  id                String                  @id @default(uuid()) @db.Uuid
+  userId            String                  @db.Uuid
+  statementId       String                  @db.Uuid
+  journalEntryId    String                  @db.Uuid
+  allocationKind    StatementAllocationKind @default(DIRECT)
+  amountPaise       BigInt
+  reversedByEntryId String?                 @db.Uuid
+  createdAt         DateTime                @default(now()) @db.Timestamptz(3)
+
+  user          User                @relation(fields: [userId], references: [id], onDelete: Restrict)
+  statement     CreditCardStatement @relation(fields: [userId, statementId], references: [userId, id], onDelete: Restrict)
+  journalEntry  JournalEntry        @relation("CreditEntryAllocations", fields: [userId, journalEntryId], references: [userId, id], onDelete: Restrict)
+  reversedBy    JournalEntry?       @relation("ReversalEntryCreditAllocs", fields: [userId, reversedByEntryId], references: [userId, id], onDelete: Restrict)
+
+  @@unique([userId, id])
+  @@index([userId, statementId])
+  @@index([userId, journalEntryId])
+  @@index([userId, reversedByEntryId])
 }

@@ -7,9 +7,7 @@ export default tseslint.config(
   {
     languageOptions: {
       parserOptions: {
-        projectService: {
-          allowDefaultProject: ["tests/*.ts", "tests/*/*.ts"],
-        },
+        project: ["./tsconfig.test.json"],
         tsconfigRootDir: import.meta.dirname,
       },
     },
@@ -26,6 +24,12 @@ export default tseslint.config(
     },
   },
   {
-    ignores: ["dist/**", "eslint.config.mjs", "prisma.config.ts", "vitest.config.ts"],
+    ignores: [
+      "dist/**",
+      "eslint.config.mjs",
+      "prisma.config.ts",
+      "vitest.config.ts",
+      "tsconfig.test.json",
+    ],
   },
 );

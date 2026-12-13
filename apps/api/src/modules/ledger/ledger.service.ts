@@ -36,6 +36,7 @@ import {
   type AccountReconciliationDiscrepancy,
   type PostEntryCommand,
   type ReconciliationReport,
+  type ReversalSideEffectHandler,
   type SerializedJournalEntry,
 } from "./ledger.types.js";
 
@@ -67,10 +68,16 @@ export function serializeJournalEntry(entry: JournalEntryWithLines): SerializedJ
 }
 
 export class LedgerService {
+  private readonly reversalHandlers: ReversalSideEffectHandler[] = [];
+
   constructor(
     private readonly prisma: PrismaClient,
     private readonly repo: LedgerRepository,
   ) {}
+
+  registerReversalSideEffectHandler(handler: ReversalSideEffectHandler): void {
+    this.reversalHandlers.push(handler);
+  }
 
   /**
    * Centralized double-entry posting engine.
@@ -376,6 +383,76 @@ export class LedgerService {
         },
         {
           ledgerAccountId: equityAccount.id,
+          direction: "CREDIT",
+          amountPaise: params.amountPaise,
+        },
+      ],
+    });
+  }
+
+  async recordCardOpeningBalanceInTx(
+    tx: Prisma.TransactionClient,
+    params: {
+      userId: string;
+      cardLedgerAccountId: string;
+      amountPaise: bigint;
+      openingDate: Date;
+      cardName: string;
+      idempotencyKey?: string;
+    },
+  ): Promise<JournalEntryWithLines> {
+    if (params.amountPaise <= 0n) {
+      throw new ValidationError("Opening balance must be greater than 0 paise.");
+    }
+
+    const existingOpening = await tx.journalEntry.findFirst({
+      where: {
+        userId: params.userId,
+        kind: "OPENING_BALANCE",
+        reversedBy: null,
+        lines: {
+          some: {
+            userId: params.userId,
+            ledgerAccountId: params.cardLedgerAccountId,
+          },
+        },
+      },
+      select: { id: true },
+    });
+
+    if (existingOpening) {
+      throw new ConflictError(
+        "DUPLICATE_OPENING_BALANCE",
+        "An opening balance entry already exists for this credit card.",
+      );
+    }
+
+    const equityAccount = await this.repo.findSystemEquityAccount(
+      tx,
+      params.userId,
+      "OPENING_BALANCE_EQUITY",
+    );
+    if (!equityAccount) {
+      throw new LedgerInvariantError(
+        "MISSING_SYSTEM_ACCOUNT",
+        "Opening Balance Equity ledger account is missing for this user.",
+      );
+    }
+
+    return this.postEntryInTx(tx, {
+      userId: params.userId,
+      kind: "OPENING_BALANCE",
+      occurredAt: params.openingDate,
+      description: `Opening balance for ${params.cardName}`,
+      idempotencyKey: params.idempotencyKey ?? null,
+      lines: [
+        {
+          ledgerAccountId: equityAccount.id,
+          direction: "DEBIT",
+          amountPaise: params.amountPaise,
+        },
+        {
+          ledgerAccountId: params.cardLedgerAccountId,
           direction: "CREDIT",
           amountPaise: params.amountPaise,
         },
@@ -690,8 +767,8 @@ export class LedgerService {
               AND je."linkedRefundForId" = ${original.id}::uuid
               AND je.kind = 'REFUND'
               AND rev.id IS NULL
-              AND la.type = 'ASSET'
-              AND jl.direction = 'DEBIT'
+              AND la.type = 'EXPENSE'
+              AND jl.direction = 'CREDIT'
           `;
 
           const alreadyRefunded = refundAgg[0]?.refundedPaise ?? 0n;
@@ -967,6 +1044,15 @@ export class LedgerService {
           lines: reversalLines,
         });
 
+        for (const handler of this.reversalHandlers) {
+          await handler(tx, {
+            userId,
+            originalEntryId: original.id,
+            originalKind: original.kind,
+            reversalEntryId: reversalEntry.id,
+          });
+        }
+
         await tx.auditLog.create({
           data: {
             userId,
@@ -997,6 +1083,9 @@ export class LedgerService {
     pagination: { page: number; limit: number; total: number };
   }> {
     let ledgerAccountId: string | undefined;
+    if (query.accountId && query.creditCardId) {
+      throw new ValidationError("Specify either accountId or creditCardId, not both.");
+    }
     if (query.accountId) {
       const account = await this.prisma.bankAccount.findFirst({
         where: { id: query.accountId, userId },
@@ -1006,6 +1095,15 @@ export class LedgerService {
         throw new NotFoundError("Account not found.");
       }
       ledgerAccountId = account.ledgerAccountId;
+    } else if (query.creditCardId) {
+      const card = await this.prisma.creditCard.findFirst({
+        where: { id: query.creditCardId, userId },
+        select: { ledgerAccountId: true },
+      });
+      if (!card) {
+        throw new NotFoundError("Credit card not found.");
+      }
+      ledgerAccountId = card.ledgerAccountId;
     }
 
     const fromDate = query.fromDate ? parseCalendarDateString(query.fromDate) : undefined;

@@ -173,3 +173,13 @@ $$\text{Net Worth} = \text{Total Assets} - \text{Total Liabilities}$$
 - **Refund Serialization**: When `originalTransactionId` is provided, `LedgerService.recordRefund` locks the original `EXPENSE` `JournalEntry` `FOR UPDATE`, verifies it is not reversed, aggregates active non-reversed linked refunds, and rejects cumulative over-refunds (`409 REFUND_EXCEEDS_ORIGINAL`). Reversing an expense with active unreversed refunds is blocked (`409 HAS_ACTIVE_REFUNDS`) until linked refunds are reversed first.
 - **Adjustments**: `LedgerService.recordAdjustment` requires an explicit `direction` (`INCREASE` | `DECREASE`), positive `amountPaise`, and mandatory `reason`, posting against `RECONCILIATION_ADJUSTMENT_EQUITY` and recording an `AuditLog` entry.
 - **Reconciliation (`LedgerService.reconcileUserLedger`)**: Aggregates all `JournalLine` rows per `LedgerAccount`, compares against `cachedBalancePaise`, verifies global trial balance (`totalDebitsPaise === totalCreditsPaise`), checks for any entry with `< 2` lines or debit/credit imbalance, logs the run to `AuditLog`, and reports discrepancies without silently mutating historical balances.
+
+
+---
+
+## 8. Phase 2 Implemented Credit Card & Billing Rules
+
+- **Cycle Clamping**: `statementCycleDay` supports `1..31` and `99` (month-end), clamped via `effectiveCycleDay(year, month, cycleDay)` in `packages/shared` (handles Feb 28/29 leap years and 30/31-day months).
+- **Billing Date Changes**: Already generated `CreditCardStatement` rows remain immutable; subsequent cycles start at `previousCycleEndDate + 1 day` (`computeNextCycleRange`).
+- **Rolling Statement Settlement**: `StatementPaymentAllocation` and `StatementCreditAllocation` track `DIRECT` settlements and `ROLLOVER_SETTLEMENT` propagations across newer closed statements that rolled over an earlier statement's unpaid balance, keeping `billedBalancePaise + unbilledBalancePaise === outstandingPaise`.
+- **Reversal of `CC_PAYMENT` / Post-Cycle `REFUND`**: `LedgerService.voidEntry` invokes `CreditCardsService.handleEntryReversalInTx` inside the same PostgreSQL transaction, marking allocations with `reversedByEntryId` and recomputing statement settlement totals and statuses (`PAID` → `OVERDUE`/`GENERATED`).

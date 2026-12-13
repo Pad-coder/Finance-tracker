@@ -15,11 +15,18 @@ export const TRANSACTION_KINDS = [
   "EXPENSE",
   "TRANSFER",
   "REFUND",
+  "CC_PAYMENT",
   "OPENING_BALANCE",
   "ADJUSTMENT",
   "REVERSAL",
 ] as const;
 export type TransactionKind = (typeof TRANSACTION_KINDS)[number];
+
+export const CARD_NETWORKS = ["VISA", "MASTERCARD", "RUPAY", "AMEX", "DINERS", "OTHER"] as const;
+export type CardNetwork = (typeof CARD_NETWORKS)[number];
+
+export const STATEMENT_STATUSES = ["GENERATED", "PARTIALLY_PAID", "PAID", "OVERDUE"] as const;
+export type StatementStatus = (typeof STATEMENT_STATUSES)[number];
 
 export const LINE_DIRECTIONS = ["DEBIT", "CREDIT"] as const;
 export type LineDirection = (typeof LINE_DIRECTIONS)[number];

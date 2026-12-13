@@ -762,3 +762,14 @@ The implemented Phase 1 schema in [apps/api/prisma/schema.prisma](file:///d:/My%
    - `CHECK ("amountPaise" > 0)` on `JournalLine` & `SavingsGoalAllocation`, `CHECK ("targetAmountPaise" > 0)` on `SavingsGoal`, `CHECK ("currency" = 'INR')` on `User` & `BankAccount`.
    - `trg_journal_entry_immutable` and `trg_journal_line_immutable` (`BEFORE UPDATE OR DELETE`, raising `ERRCODE = 'P0001'`).
    - Deferred constraint triggers `trg_journal_entry_balanced_on_entry` and `trg_journal_entry_balanced_on_line` (`DEFERRABLE INITIALLY DEFERRED`) enforcing `>= 2` lines, same `userId`, positive amounts, and `SUM(DEBIT) = SUM(CREDIT)` at `COMMIT`.
+
+
+---
+
+## 7. Phase 2 Implemented Schema & Triggers (Updated Post-Phase 2)
+
+Implemented in [apps/api/prisma/schema.prisma](file:///d:/My%20Projects/Finance%20tracker/apps/api/prisma/schema.prisma) and incremental migration `20261213123536_phase2_credit_cards_and_statements`:
+- Added `TransactionKind.CC_PAYMENT`, `CardNetwork`, `StatementStatus` (`GENERATED`, `PARTIALLY_PAID`, `PAID`, `OVERDUE`), and `StatementAllocationKind` (`DIRECT`, `ROLLOVER_SETTLEMENT`).
+- Added `CreditCard`, `CreditCardStatement`, `CreditCardStatementLine`, `StatementPaymentAllocation`, and `StatementCreditAllocation`, all with composite `[userId, relatedId]` foreign keys (`ON DELETE RESTRICT`) and `@db.Timestamptz(3)` / `@db.Date` separation.
+- Statement-to-line snapshots live in `CreditCardStatementLine` (`@@unique([userId, journalLineId])`) so `JournalLine` remains 100% immutable (`trg_journal_line_immutable` untouched).
+- Added `trg_credit_card_prevent_delete_with_history`, `trg_credit_card_statement_snapshot_immutable`, `trg_credit_card_statement_line_immutable`, and `CreditCard` / `CreditCardStatement` `CHECK` constraints.

@@ -82,8 +82,18 @@ export const reverseTransactionSchema = z.object({
 
 export const listTransactionsQuerySchema = z.object({
   accountId: z.string().uuid().optional(),
+  creditCardId: z.string().uuid().optional(),
   kind: z
-    .enum(["INCOME", "EXPENSE", "TRANSFER", "REFUND", "OPENING_BALANCE", "ADJUSTMENT", "REVERSAL"])
+    .enum([
+      "INCOME",
+      "EXPENSE",
+      "TRANSFER",
+      "REFUND",
+      "CC_PAYMENT",
+      "OPENING_BALANCE",
+      "ADJUSTMENT",
+      "REVERSAL",
+    ])
     .optional(),
   fromDate: z
     .string()

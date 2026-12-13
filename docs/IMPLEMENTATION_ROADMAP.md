@@ -20,11 +20,12 @@
   - Endpoints for `income`, `expense`, `transfer`, `refund`, `adjustment`, `reverse`, `accounts`, `savings-goals`, `categories`, and `ledger`.
 - **Exit Gate**: Verified against real PostgreSQL 16.16 (`pnpm test` — 22/22 tests passed; `lint`, `typecheck`, `build`, `format:check` passed).
 
-## Phase 2: Credit Cards, Billing Cycles & Statements (Weeks 4–5)
+## Phase 2: Credit Cards, Billing Cycles & Statements — **COMPLETED**
 - **Deliverables**:
-  - `credit-cards` module: unlimited cards, `SharedLimitGroup`, available limit calculation.
-  - `statements` module: IST billing cycle date engine, on-demand + scheduled statement generation, `CC_PAYMENT` FIFO allocation, refund adjustments, overdue state transitions.
-- **Exit Gate**: Full test suite covering cycle day 1–28 & `99` (month-end), leap years, partial/overpayments, and post-cycle refunds.
+  - `packages/shared/credit-cards`: leap-year/Feb/month-end (`1..31` & `99`) IST billing cycle calculator and `BigInt` half-up minimum due engine.
+  - `credit-cards` module (`apps/api/src/modules/credit-cards/`): unlimited cards backed by `LIABILITY` `LedgerAccount`, credit limit enforcement, purchases, refunds (pre- & post-statement), adjustments, `CC_PAYMENT` FIFO + rollover settlement, overdue status tracking, and `CC_PAYMENT` reversal handling.
+  - Incremental PostgreSQL migration (`20261213123536_phase2_credit_cards_and_statements`) with composite tenant FKs, `CHECK` constraints, `CreditCard` history-delete protection, and `CreditCardStatement` snapshot immutability triggers.
+- **Exit Gate**: Verified against real PostgreSQL 16.16 (`pnpm test` — 37/37 tests passed across `packages/shared` and `apps/api`; `lint`, `typecheck`, `build`, `format:check` passed; audited in [PHASE_2_VERIFICATION_REPORT.md](file:///d:/My%20Projects/Finance%20tracker/docs/PHASE_2_VERIFICATION_REPORT.md)).
 
 ## Phase 3: Budgets, EMIs, Subscriptions, Reminders & Analytics (Weeks 6–7)
 - **Deliverables**:

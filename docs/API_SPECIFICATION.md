@@ -154,3 +154,13 @@ In Phase 1, all implemented routes use the canonical response envelope:
 - **Ledger**: `GET /api/v1/ledger/accounts/:id/balance`, `GET /api/v1/ledger/accounts/:id/entries`, `POST /api/v1/ledger/reconcile`
 
 *(Credit cards, statements, EMIs, budgets, subscriptions, imports, and analytics remain scheduled for Phases 2–5.)*
+
+
+---
+
+## 4. Phase 2 Implemented Endpoints (Active)
+
+- **Credit Cards CRUD**: `GET /api/v1/credit-cards`, `GET /api/v1/credit-cards/:id`, `POST /api/v1/credit-cards` (`Idempotency-Key` supported), `PATCH /api/v1/credit-cards/:id`, `DELETE /api/v1/credit-cards/:id` (archives card)
+- **Card Transactions**: `POST /api/v1/credit-cards/:id/purchases`, `POST /api/v1/credit-cards/:id/refunds`, `POST /api/v1/credit-cards/:id/adjustments`, `POST /api/v1/credit-cards/:id/payments`, `GET /api/v1/credit-cards/:id/transactions`
+- **Statements**: `POST /api/v1/credit-cards/:id/statements/generate`, `GET /api/v1/credit-cards/:id/statements`, `GET /api/v1/credit-cards/:id/statements/:statementId`
+- **Transactions Query Extension**: `GET /api/v1/transactions?creditCardId=<uuid>&kind=CC_PAYMENT`

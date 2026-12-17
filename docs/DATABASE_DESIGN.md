@@ -773,3 +773,21 @@ Implemented in [apps/api/prisma/schema.prisma](file:///d:/My%20Projects/Finance%
 - Added `CreditCard`, `CreditCardStatement`, `CreditCardStatementLine`, `StatementPaymentAllocation`, and `StatementCreditAllocation`, all with composite `[userId, relatedId]` foreign keys (`ON DELETE RESTRICT`) and `@db.Timestamptz(3)` / `@db.Date` separation.
 - Statement-to-line snapshots live in `CreditCardStatementLine` (`@@unique([userId, journalLineId])`) so `JournalLine` remains 100% immutable (`trg_journal_line_immutable` untouched).
 - Added `trg_credit_card_prevent_delete_with_history`, `trg_credit_card_statement_snapshot_immutable`, `trg_credit_card_statement_line_immutable`, and `CreditCard` / `CreditCardStatement` `CHECK` constraints.
+
+
+---
+
+## 8. Phase 3 Planned Schema & Constraints (Not Yet Implemented — `DESIGN APPROVED — READY FOR PHASE 3 IMPLEMENTATION`)
+
+To be added via a new incremental migration in Phase 3 without modifying Phase 1 or Phase 2 migrations (see [PHASE_3_ARCHITECTURE.md](file:///d:/My%20Projects/Finance%20tracker/docs/PHASE_3_ARCHITECTURE.md) for full field-by-field definitions):
+- **Enums**:
+  - Extend `TransactionKind` with `EMI_CONVERSION`, `EMI_INSTALLMENT`, `EMI_FORECLOSURE`.
+  - Add `EmiSourceType`, `EmiCreationMode`, `EmiStatus`, `InstallmentStatus`, `RecurrenceCadence`, `SubscriptionStatus`, `ReminderType`, `ReminderStatus` (including `CANCELLED` for stale reminder retirement).
+- **Proposed Tables (all with `userId`, `@@unique([userId, id])`, composite `[userId, relatedId]` FKs with `ON DELETE RESTRICT`, `@db.Timestamptz(3)` instants, and `@db.Date` calendar dates)**:
+  - `Budget`: composite FK `[userId, categoryId]` -> `Category([userId, id])`, partial unique index `uq_budget_overall_month` on `("userId", "monthKey") WHERE "categoryId" IS NULL`, `CHECK ("limitPaise" > 0 AND "carryoverPaise" >= 0)`.
+  - `EmiPlan`: composite FKs to `LedgerAccount([userId, id])` (`principalLedgerAcctId`), `CreditCard([userId, id])`, `BankAccount([userId, id])`, and `JournalEntry([userId, id])` (`convertedFromEntryId`, `initialEntryId`, `foreclosureEntryId`). Enforces `CHECK ("principalPaise" >= "tenureMonths")` as a database lower bound (complemented by complete service-layer schedule simulation rejecting `0`-principal/negative-amortization/balloon schedules with `422 INVALID_EMI_SCHEDULE`), source-instrument XOR check, creation-mode check, partial unique index `uq_emi_active_converted_entry`, and `BEFORE DELETE` history trigger. When `CONVERT_CARD_PURCHASE` converts an already-billed purchase, `StatementCreditAllocation` (`DIRECT`/`ROLLOVER_SETTLEMENT`) settles unpaid closed statements while keeping immutable `CreditCardStatement` and `CreditCardStatementLine` snapshots intact.
+  - `EmiInstallment`: composite FKs to `EmiPlan([userId, id])` and `JournalEntry([userId, id])`, `CHECK ("totalPaise" = "principalPaise" + "interestPaise" + "gstPaise" AND "totalPaise" > 0)`, and `BEFORE DELETE` protection trigger.
+  - `Subscription` & `SubscriptionPayment`: `Subscription` enforces mutually exclusive `bankAccountId` / `creditCardId`; `SubscriptionPayment` enforces partial unique index `uq_subscription_active_billing_date` on `("userId", "subscriptionId", "billingDate") WHERE "reversedByEntryId" IS NULL` to prevent duplicate billing occurrences across both scheduled and explicit retroactive `billingDate` catch-up payments (`nextDueDate` advances only when `billingDate >= nextDueDate`).
+  - `Reminder`: `@@unique([userId, dedupKey])` for idempotent `ON CONFLICT DO NOTHING` sync, plus transactional service-layer validation for polymorphic `(relatedEntityType, relatedId)` pairs enforcing entity existence, `userId` ownership (`FOR SHARE`), and active lifecycle status (`CreditCardStatement` unpaid + unarchived card; `EmiInstallment` `SCHEDULED` + `ACTIVE` plan; `Subscription` `ACTIVE`).
+  - `NetWorthSnapshot`: `@@unique([userId, snapshotDate])`, `CHECK ("netWorthPaise" = "totalAssetsPaise" - "totalLiabilitiesPaise")`.
+- **Alignment Note**: Phase 1 & Phase 2 implemented models do *not* contain pre-Phase-1 draft fields `User.monthStartDay`, `Category.parentId`, or `CreditCard.sharedLimitGroupId`; Phase 3 integrates strictly with actual implemented fields (`User.timezone`, `BankAccount.includeInNetWorth`, `CreditCard.creditLimitPaise`, `JournalEntry.postedDateIst`, `CreditCardStatement`).

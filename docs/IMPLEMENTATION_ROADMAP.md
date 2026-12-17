@@ -27,13 +27,14 @@
   - Incremental PostgreSQL migration (`20261213123536_phase2_credit_cards_and_statements`) with composite tenant FKs, `CHECK` constraints, `CreditCard` history-delete protection, and `CreditCardStatement` snapshot immutability triggers.
 - **Exit Gate**: Verified against real PostgreSQL 16.16 (`pnpm test` — 37/37 tests passed across `packages/shared` and `apps/api`; `lint`, `typecheck`, `build`, `format:check` passed; audited in [PHASE_2_VERIFICATION_REPORT.md](file:///d:/My%20Projects/Finance%20tracker/docs/PHASE_2_VERIFICATION_REPORT.md)).
 
-## Phase 3: Budgets, EMIs, Subscriptions, Reminders & Analytics (Weeks 6–7)
+## Phase 3: Budgets, EMIs, Subscriptions, Reminders & Analytics — `DESIGN APPROVED — READY FOR PHASE 3 IMPLEMENTATION`
+- **Architecture Spec**: [PHASE_3_ARCHITECTURE.md](file:///d:/My%20Projects/Finance%20tracker/docs/PHASE_3_ARCHITECTURE.md) *(Not Yet Implemented)*
 - **Deliverables**:
-  - `budgets` module: monthly overall & category budgets, refund-netted consumption, alert thresholds.
-  - `emis` module: reducing-balance integer amortization, CC blocked-limit EMI & Bank loan EMI posting, foreclosure.
-  - `subscriptions` & `reminders` modules: recurring schedules, automated due-date reminder generation, optional Expo Push integration.
-  - `analytics` module: monthly cashflow, savings rate, credit utilization, net worth live + snapshot history.
-- **Exit Gate**: Verified zero double-counting across EMIs, transfers, and CC payments in analytics and net worth tests.
+  - `budgets` module: monthly overall & category budgets, refund-netted consumption (negative consumption safe), alert thresholds, optional rollover.
+  - `emis` module: pure `BigInt` (`10^24` fixed-point) reducing-balance amortization with complete schedule simulation validation (`INVALID_EMI_SCHEDULE` anti-balloon/zero-principal guards + 6-category precision test suite), strict creation-mode validation (`NEW_PURCHASE` / `CONVERT_CARD_PURCHASE` with automatic `StatementCreditAllocation` on billed purchases / `NEW_LOAN_DISBURSEMENT` / `OPENING_EXISTING`), CC blocked-limit integration, sequential installment posting, LIFO-only installment reversal, and full foreclosure + foreclosure reversal.
+  - `subscriptions` & `reminders` modules: recurring schedules with `Subscription ... FOR UPDATE` locking, retroactive + scheduled `billingDate` support (`nextDueDate` advances only when `billingDate >= nextDueDate`), `SubscriptionPayment` occurrence-level duplicate prevention (`uq_subscription_active_billing_date`), idempotent `dedupKey` reminder sync, stale reminder `CANCELLED` retirement, auto-completion on settlement, and transactional polymorphic tenant + lifecycle validation.
+  - `analytics` module: ledger-reconciled monthly cashflow, savings rate, credit utilization, multi-month trends, and live + IST-date upserted `NetWorthSnapshot` series.
+- **Exit Gate**: Verified zero double-counting across EMIs, fees, transfers, savings goals, and CC payments in analytics and net worth tests, plus full PostgreSQL concurrency & isolation verification.
 
 ## Phase 4: Mobile App MVP & Offline-First Sync (Weeks 8–10)
 - **Deliverables**:

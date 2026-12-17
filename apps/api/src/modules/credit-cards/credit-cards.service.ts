@@ -102,6 +102,7 @@ export class CreditCardsService {
     computedOutstandingPaise: bigint,
     latestStatement: CreditCardStatement | null,
     todayIst: Date,
+    activeEmiPrincipalPaise = 0n,
   ): SerializedCreditCard {
     let billedBalancePaise = 0n;
     if (latestStatement) {
@@ -113,7 +114,7 @@ export class CreditCardsService {
     }
 
     const unbilledBalancePaise = computedOutstandingPaise - billedBalancePaise;
-    const rawAvailable = card.creditLimitPaise - computedOutstandingPaise;
+    const rawAvailable = card.creditLimitPaise - computedOutstandingPaise - activeEmiPrincipalPaise;
     const availableCreditPaise = rawAvailable > 0n ? rawAvailable : 0n;
     const currentCycle = this.computeOpenCycleRange(card, latestStatement, todayIst);
 
@@ -135,6 +136,7 @@ export class CreditCardsService {
       isArchived: card.isArchived,
       outstandingPaise: paiseToString(computedOutstandingPaise),
       cachedOutstandingPaise: paiseToString(card.ledgerAccount.cachedBalancePaise),
+      activeEmiPrincipalPaise: paiseToString(activeEmiPrincipalPaise),
       billedBalancePaise: paiseToString(billedBalancePaise),
       unbilledBalancePaise: paiseToString(unbilledBalancePaise),
       availableCreditPaise: paiseToString(availableCreditPaise),
@@ -172,10 +174,16 @@ export class CreditCardsService {
       this.prisma.creditCard.count({ where }),
     ]);
 
-    const balanceMap = await this.repo.computeLiabilityBalancesMap(
-      userId,
-      cards.map((c) => c.ledgerAccountId),
-    );
+    const [balanceMap, activeEmiMap] = await Promise.all([
+      this.repo.computeLiabilityBalancesMap(
+        userId,
+        cards.map((c) => c.ledgerAccountId),
+      ),
+      this.repo.computeActiveEmiPrincipalByCardMap(
+        userId,
+        cards.map((c) => c.id),
+      ),
+    ]);
 
     return {
       items: cards.map((c) =>
@@ -184,6 +192,7 @@ export class CreditCardsService {
           balanceMap.get(c.ledgerAccountId) ?? 0n,
           c.statements[0] ?? null,
           todayIst,
+          activeEmiMap.get(c.id) ?? 0n,
         ),
       ),
       pagination: { page: query.page, limit: query.limit, total },
@@ -206,12 +215,16 @@ export class CreditCardsService {
       throw new NotFoundError("Credit card not found.");
     }
 
-    const balanceMap = await this.repo.computeLiabilityBalancesMap(userId, [card.ledgerAccountId]);
+    const [balanceMap, activeEmiMap] = await Promise.all([
+      this.repo.computeLiabilityBalancesMap(userId, [card.ledgerAccountId]),
+      this.repo.computeActiveEmiPrincipalByCardMap(userId, [card.id]),
+    ]);
     return this.serializeCard(
       card,
       balanceMap.get(card.ledgerAccountId) ?? 0n,
       card.statements[0] ?? null,
       todayIst,
+      activeEmiMap.get(card.id) ?? 0n,
     );
   }
 
@@ -389,14 +402,16 @@ export class CreditCardsService {
       return saved;
     });
 
-    const balanceMap = await this.repo.computeLiabilityBalancesMap(userId, [
-      updated.ledgerAccountId,
+    const [balanceMap, activeEmiMap] = await Promise.all([
+      this.repo.computeLiabilityBalancesMap(userId, [updated.ledgerAccountId]),
+      this.repo.computeActiveEmiPrincipalByCardMap(userId, [updated.id]),
     ]);
     return this.serializeCard(
       updated,
       balanceMap.get(updated.ledgerAccountId) ?? 0n,
       updated.statements[0] ?? null,
       todayIst,
+      activeEmiMap.get(updated.id) ?? 0n,
     );
   }
 
@@ -450,14 +465,16 @@ export class CreditCardsService {
       return saved;
     });
 
-    const balanceMap = await this.repo.computeLiabilityBalancesMap(userId, [
-      archived.ledgerAccountId,
+    const [balanceMap, activeEmiMap] = await Promise.all([
+      this.repo.computeLiabilityBalancesMap(userId, [archived.ledgerAccountId]),
+      this.repo.computeActiveEmiPrincipalByCardMap(userId, [archived.id]),
     ]);
     return this.serializeCard(
       archived,
       balanceMap.get(archived.ledgerAccountId) ?? 0n,
       archived.statements[0] ?? null,
       todayIst,
+      activeEmiMap.get(archived.id) ?? 0n,
     );
   }
 
@@ -504,6 +521,13 @@ export class CreditCardsService {
           );
         }
 
+        // Lock active card EMI plans before ledger account (respecting CreditCard -> EmiPlan -> LedgerAccount lock order)
+        const activeEmiPrincipal = await this.repo.getActiveEmiPrincipalForCardInTx(
+          tx,
+          userId,
+          card.id,
+        );
+
         // Lock card ledger account to verify available credit limit safely under concurrency
         const cardLedgerRows = await tx.$queryRaw<Array<{ cachedBalancePaise: bigint }>>`
           SELECT "cachedBalancePaise"
@@ -513,10 +537,10 @@ export class CreditCardsService {
           FOR UPDATE
         `;
         const currentOutstanding = cardLedgerRows[0]?.cachedBalancePaise ?? 0n;
-        const rawAvailable = card.creditLimitPaise - currentOutstanding;
+        const rawAvailable = card.creditLimitPaise - currentOutstanding - activeEmiPrincipal;
         const availableCredit = rawAvailable > 0n ? rawAvailable : 0n;
 
-        if (currentOutstanding + amountPaise > card.creditLimitPaise) {
+        if (currentOutstanding + activeEmiPrincipal + amountPaise > card.creditLimitPaise) {
           throw new CreditLimitExceededError(availableCredit, amountPaise);
         }
 
@@ -552,6 +576,31 @@ export class CreditCardsService {
     });
 
     return { entry: res.payload.entry, replayed: res.replayed };
+  }
+
+  /**
+   * Public wrapper allowing EmiService to allocate a billed credit-card EMI conversion
+   * credit entry onto unpaid closed statements within the same database transaction.
+   */
+  async allocateCreditForEntryInTx(
+    tx: Prisma.TransactionClient,
+    params: {
+      userId: string;
+      creditCardId: string;
+      journalEntryId: string;
+      amountPaise: bigint;
+      maxCycleEndDateInclusive: Date;
+    },
+  ): Promise<void> {
+    await this.allocateSettlementInTx(tx, {
+      userId: params.userId,
+      creditCardId: params.creditCardId,
+      journalEntryId: params.journalEntryId,
+      settlementAmountPaise: params.amountPaise,
+      settlementKind: "CREDIT",
+      maxCycleEndDateInclusive: params.maxCycleEndDateInclusive,
+      todayIst: toIstCalendarDate(new Date()),
+    });
   }
 
   /**
@@ -717,6 +766,21 @@ export class CreditCardsService {
             throw new ConflictError(
               "EXPENSE_ALREADY_REVERSED",
               "Cannot refund an expense transaction that has already been reversed.",
+            );
+          }
+
+          const activeEmiConversion = await tx.emiPlan.findFirst({
+            where: {
+              userId,
+              convertedFromEntryId: original.id,
+              status: { not: "CANCELLED" },
+            },
+            select: { id: true },
+          });
+          if (activeEmiConversion) {
+            throw new ConflictError(
+              "HAS_ACTIVE_EMI_CONVERSION",
+              "Cannot refund a credit card purchase while an EMI conversion is active.",
             );
           }
 
@@ -1187,7 +1251,7 @@ export class CreditCardsService {
             });
           } else {
             creditsPaise += line.amountPaise;
-            if (line.kind === "REFUND") {
+            if (line.kind === "REFUND" || line.kind === "EMI_CONVERSION") {
               const prev = postCycleCreditsByEntry.get(line.journalEntryId);
               postCycleCreditsByEntry.set(line.journalEntryId, {
                 kind: "CREDIT",

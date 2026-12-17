@@ -18,6 +18,7 @@ export interface SerializedCreditCard {
   isArchived: boolean;
   outstandingPaise: string;
   cachedOutstandingPaise: string;
+  activeEmiPrincipalPaise: string;
   billedBalancePaise: string;
   unbilledBalancePaise: string;
   availableCreditPaise: string;

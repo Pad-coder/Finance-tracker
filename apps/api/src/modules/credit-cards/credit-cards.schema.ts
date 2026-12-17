@@ -131,7 +131,17 @@ export const cardStatementParamsSchema = z.object({
 
 export const listCardTransactionsQuerySchema = z.object({
   kind: z
-    .enum(["EXPENSE", "REFUND", "CC_PAYMENT", "OPENING_BALANCE", "ADJUSTMENT", "REVERSAL"])
+    .enum([
+      "EXPENSE",
+      "REFUND",
+      "CC_PAYMENT",
+      "OPENING_BALANCE",
+      "ADJUSTMENT",
+      "REVERSAL",
+      "EMI_CONVERSION",
+      "EMI_INSTALLMENT",
+      "EMI_FORECLOSURE",
+    ])
     .optional(),
   fromDate: z
     .string()

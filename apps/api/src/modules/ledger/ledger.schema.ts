@@ -93,6 +93,9 @@ export const listTransactionsQuerySchema = z.object({
       "OPENING_BALANCE",
       "ADJUSTMENT",
       "REVERSAL",
+      "EMI_CONVERSION",
+      "EMI_INSTALLMENT",
+      "EMI_FORECLOSURE",
     ])
     .optional(),
   fromDate: z

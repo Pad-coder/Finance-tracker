@@ -164,3 +164,98 @@ In Phase 1, all implemented routes use the canonical response envelope:
 - **Card Transactions**: `POST /api/v1/credit-cards/:id/purchases`, `POST /api/v1/credit-cards/:id/refunds`, `POST /api/v1/credit-cards/:id/adjustments`, `POST /api/v1/credit-cards/:id/payments`, `GET /api/v1/credit-cards/:id/transactions`
 - **Statements**: `POST /api/v1/credit-cards/:id/statements/generate`, `GET /api/v1/credit-cards/:id/statements`, `GET /api/v1/credit-cards/:id/statements/:statementId`
 - **Transactions Query Extension**: `GET /api/v1/transactions?creditCardId=<uuid>&kind=CC_PAYMENT`
+
+
+---
+
+## 5. Phase 3 Planned Endpoints (Not Yet Implemented — `DESIGN APPROVED — READY FOR PHASE 3 IMPLEMENTATION`)
+
+All Phase 3 endpoints below use the Phase 1/2 canonical response envelope (`{ "success": true, "data": ..., "meta"?: ... }` / `{ "success": false, "error": { "code", "message", "details"? } }`) and base-10 paise integer strings (`"currency": "INR"`).
+
+- **Budgets**:
+  - `GET /api/v1/budgets?month=YYYY-MM` — Returns `{ spentPaise, effectiveLimitPaise, remainingPaise, utilizationPercent, alertState }` (negative `spentPaise` preserved; `utilizationPercent` floored at `0`).
+  - `PUT /api/v1/budgets` — Upsert overall (`categoryId: null`) or `EXPENSE` category monthly budget.
+  - `DELETE /api/v1/budgets/:id` — Delete budget rule (ledger history untouched).
+- **EMIs**:
+  - `GET /api/v1/emis`, `GET /api/v1/emis/:id`
+  - `POST /api/v1/emis` (`NEW_PURCHASE` | `CONVERT_CARD_PURCHASE` | `NEW_LOAN_DISBURSEMENT` | `OPENING_EXISTING`, `Idempotency-Key` supported; runs full schedule simulation returning `422 INVALID_EMI_SCHEDULE` if any installment violates positive principal / anti-balloon invariants; billed `CONVERT_CARD_PURCHASE` automatically emits `StatementCreditAllocation` against unpaid closed statements)
+  - `POST /api/v1/emis/:id/installments/:installmentNo/post` (`Idempotency-Key` supported; sequential posting enforced)
+  - `POST /api/v1/emis/:id/foreclose` (`Idempotency-Key` supported; optional `foreclosureFeePaise` & `bankAccountId`)
+- **Subscriptions**:
+  - `GET /api/v1/subscriptions`, `GET /api/v1/subscriptions/:id`, `POST /api/v1/subscriptions`, `PATCH /api/v1/subscriptions/:id`
+  - `POST /api/v1/subscriptions/:id/record-payment` (`Idempotency-Key` + occurrence `billingDate` uniqueness enforced via `SubscriptionPayment` under `Subscription ... FOR UPDATE`; optional `billingDate` defaults to `nextDueDate` and supports historical catch-up, advancing `nextDueDate` only when `billingDate >= nextDueDate`)
+- **Reminders**:
+  - `GET /api/v1/reminders`, `POST /api/v1/reminders`, `POST /api/v1/reminders/sync`, `PATCH /api/v1/reminders/:id` (all polymorphic `(relatedEntityType, relatedId)` links validated transactionally for paired completeness, allowlisted type, entity existence + `userId` ownership, and active lifecycle status)
+- **Analytics & Net Worth**:
+  - `GET /api/v1/analytics/monthly?month=YYYY-MM`
+  - `GET /api/v1/analytics/trends?months=6`
+  - `GET /api/v1/analytics/net-worth`
+  - `POST /api/v1/analytics/net-worth/snapshots` (idempotent IST-date `ON CONFLICT DO UPDATE` snapshot)
+
+### Sample Request/Response: `POST /api/v1/emis` (`CONVERT_CARD_PURCHASE` — Not Yet Implemented)
+```json
+{
+  "sourceType": "CREDIT_CARD",
+  "creationMode": "CONVERT_CARD_PURCHASE",
+  "creditCardId": "6b8b4567-e89b-12d3-a456-426614174000",
+  "originalTransactionId": "8f14e45f-ea9b-42d3-a456-426614174111",
+  "title": "Laptop 6M EMI",
+  "annualInterestBps": 1500,
+  "gstRateBps": 1800,
+  "tenureMonths": 6,
+  "startDate": "2026-12-15",
+  "emiDayOfMonth": 15
+}
+```
+Response (`201 Created`):
+```json
+{
+  "success": true,
+  "data": {
+    "id": "9a2c1111-e89b-12d3-a456-426614174222",
+    "sourceType": "CREDIT_CARD",
+    "creationMode": "CONVERT_CARD_PURCHASE",
+    "status": "ACTIVE",
+    "principalPaise": "2400000",
+    "remainingPrincipalPaise": "2400000",
+    "annualInterestBps": 1500,
+    "gstRateBps": 1800,
+    "tenureMonths": 6,
+    "currency": "INR",
+    "installments": [
+      {
+        "installmentNo": 1,
+        "dueDate": "2026-12-15",
+        "principalPaise": "387643",
+        "interestPaise": "30000",
+        "gstPaise": "5400",
+        "totalPaise": "423043",
+        "status": "SCHEDULED"
+      }
+    ]
+  }
+}
+```
+
+### Sample Request/Response: `POST /api/v1/emis/:id/foreclose` (Not Yet Implemented)
+```json
+{
+  "foreclosureFeePaise": "25000",
+  "occurredAt": "2027-01-10T10:00:00.000Z",
+  "reason": "Early closure"
+}
+```
+Response (`200 OK`):
+```json
+{
+  "success": true,
+  "data": {
+    "id": "9a2c1111-e89b-12d3-a456-426614174222",
+    "status": "FORECLOSED",
+    "remainingPrincipalPaise": "0",
+    "foreclosedPrincipalPaise": "2012357",
+    "foreclosureFeePaise": "25000",
+    "foreclosureEntryId": "4d11f222-ea9b-42d3-a456-426614174333"
+  }
+}
+```

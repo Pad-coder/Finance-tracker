@@ -41,6 +41,9 @@ enum TransactionKind {
   OPENING_BALANCE
   ADJUSTMENT
   REVERSAL
+  EMI_CONVERSION
+  EMI_INSTALLMENT
+  EMI_FORECLOSURE
 }
 
 enum CardNetwork {
@@ -80,6 +83,66 @@ enum IdempotencyStatus {
 }
 
 // ==========================================
+// ENUMS (PHASE 3)
+// ==========================================
+
+enum EmiSourceType {
+  CREDIT_CARD
+  BANK_LOAN
+}
+
+enum EmiCreationMode {
+  NEW_PURCHASE
+  CONVERT_CARD_PURCHASE
+  NEW_LOAN_DISBURSEMENT
+  OPENING_EXISTING
+}
+
+enum EmiStatus {
+  ACTIVE
+  COMPLETED
+  FORECLOSED
+  CANCELLED
+}
+
+enum InstallmentStatus {
+  SCHEDULED
+  POSTED
+  FORECLOSED
+  CANCELLED
+}
+
+enum RecurrenceCadence {
+  WEEKLY
+  MONTHLY
+  QUARTERLY
+  YEARLY
+  CUSTOM_DAYS
+}
+
+enum SubscriptionStatus {
+  ACTIVE
+  PAUSED
+  CANCELLED
+}
+
+enum ReminderType {
+  CC_BILL_DUE
+  EMI_DUE
+  SUBSCRIPTION_RENEWAL
+  SALARY_CHECKIN
+  CUSTOM
+}
+
+enum ReminderStatus {
+  PENDING
+  SENT
+  DISMISSED
+  COMPLETED
+  CANCELLED
+}
+
+// ==========================================
 // 1. IDENTITY & SESSIONS
 // ==========================================
 
@@ -109,6 +172,13 @@ model User {
   journalLines           JournalLine[]
   idempotencyRecords     IdempotencyRecord[]
   auditLogs              AuditLog[]
+  budgets                Budget[]
+  emiPlans               EmiPlan[]
+  emiInstallments        EmiInstallment[]
+  subscriptions          Subscription[]
+  subscriptionPayments   SubscriptionPayment[]
+  reminders              Reminder[]
+  netWorthSnapshots      NetWorthSnapshot[]
 }
 
 model Session {
@@ -166,6 +236,7 @@ model LedgerAccount {
   bankAccount  BankAccount?
   creditCard   CreditCard?
   category     Category?
+  emiPlan      EmiPlan?
   journalLines JournalLine[]
 
   @@unique([userId, id])
@@ -200,6 +271,12 @@ model JournalEntry {
   reversedPayAllocs     StatementPaymentAllocation[] @relation("ReversalEntryPayAllocs")
   creditAllocations     StatementCreditAllocation[]  @relation("CreditEntryAllocations")
   reversedCreditAllocs  StatementCreditAllocation[]  @relation("ReversalEntryCreditAllocs")
+  emiConversions        EmiPlan[]                    @relation("EmiConvertedFromEntry")
+  emiInitialPlan        EmiPlan?                     @relation("EmiInitialEntry")
+  emiForeclosedPlan     EmiPlan?                     @relation("EmiForeclosureEntry")
+  emiInstallment        EmiInstallment?              @relation("EmiInstallmentEntry")
+  subscriptionPayment   SubscriptionPayment?         @relation("SubscriptionPaymentEntry")
+  reversedSubPayments   SubscriptionPayment[]        @relation("ReversalEntrySubPayments")
 
   @@unique([userId, id])
   @@unique([userId, idempotencyKey])
@@ -252,6 +329,8 @@ model BankAccount {
   ledgerAccount          LedgerAccount           @relation(fields: [userId, ledgerAccountId], references: [userId, id], onDelete: Restrict)
   linkedSavingsGoals     SavingsGoal[]
   savingsGoalAllocations SavingsGoalAllocation[]
+  emiPlans               EmiPlan[]
+  subscriptions          Subscription[]
 
   @@unique([userId, id])
   @@unique([userId, ledgerAccountId])
@@ -318,8 +397,10 @@ model Category {
   createdAt       DateTime     @default(now()) @db.Timestamptz(3)
   updatedAt       DateTime     @updatedAt @db.Timestamptz(3)
 
-  user          User          @relation(fields: [userId], references: [id], onDelete: Restrict)
-  ledgerAccount LedgerAccount @relation(fields: [userId, ledgerAccountId], references: [userId, id], onDelete: Restrict)
+  user          User           @relation(fields: [userId], references: [id], onDelete: Restrict)
+  ledgerAccount LedgerAccount  @relation(fields: [userId, ledgerAccountId], references: [userId, id], onDelete: Restrict)
+  budgets       Budget[]
+  subscriptions Subscription[]
 
   @@unique([userId, id])
   @@unique([userId, ledgerAccountId])
@@ -396,6 +477,8 @@ model CreditCard {
   user          User                  @relation(fields: [userId], references: [id], onDelete: Restrict)
   ledgerAccount LedgerAccount         @relation(fields: [userId, ledgerAccountId], references: [userId, id], onDelete: Restrict)
   statements    CreditCardStatement[]
+  emiPlans      EmiPlan[]
+  subscriptions Subscription[]
 
   @@unique([userId, id])
   @@unique([userId, ledgerAccountId])
@@ -491,4 +574,186 @@ model StatementCreditAllocation {
   @@index([userId, statementId])
   @@index([userId, journalEntryId])
   @@index([userId, reversedByEntryId])
+}
+
+// ==========================================
+// 8. BUDGETS, EMIS, SUBSCRIPTIONS, REMINDERS & ANALYTICS (PHASE 3)
+// ==========================================
+
+model Budget {
+  id              String   @id @default(uuid()) @db.Uuid
+  userId          String   @db.Uuid
+  categoryId      String?  @db.Uuid
+  monthKey        String   @db.VarChar(7)
+  limitPaise      BigInt
+  alertAtPercent  Int      @default(80)
+  rolloverEnabled Boolean  @default(false)
+  carryoverPaise  BigInt   @default(0)
+  isArchived      Boolean  @default(false)
+  createdAt       DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt       DateTime @updatedAt @db.Timestamptz(3)
+
+  user     User      @relation(fields: [userId], references: [id], onDelete: Restrict)
+  category Category? @relation(fields: [userId, categoryId], references: [userId, id], onDelete: Restrict)
+
+  @@unique([userId, id])
+  @@index([userId, monthKey, isArchived])
+  @@index([userId, categoryId, monthKey])
+}
+
+model EmiPlan {
+  id                       String          @id @default(uuid()) @db.Uuid
+  userId                   String          @db.Uuid
+  principalLedgerAcctId    String          @unique @db.Uuid
+  sourceType               EmiSourceType
+  creationMode             EmiCreationMode
+  creditCardId             String?         @db.Uuid
+  bankAccountId            String?         @db.Uuid
+  convertedFromEntryId     String?         @db.Uuid
+  initialEntryId           String?         @unique @db.Uuid
+  foreclosureEntryId       String?         @unique @db.Uuid
+  title                    String          @db.VarChar(120)
+  merchant                 String?         @db.VarChar(120)
+  principalPaise           BigInt
+  remainingPrincipalPaise  BigInt
+  foreclosedPrincipalPaise BigInt?
+  annualInterestBps        Int
+  gstRateBps               Int             @default(1800)
+  processingFeePaise       BigInt          @default(0)
+  foreclosureFeePaise      BigInt?
+  tenureMonths             Int
+  startDate                DateTime        @db.Date
+  emiDayOfMonth            Int
+  status                   EmiStatus       @default(ACTIVE)
+  foreclosedAt             DateTime?       @db.Timestamptz(3)
+  createdAt                DateTime        @default(now()) @db.Timestamptz(3)
+  updatedAt                DateTime        @updatedAt @db.Timestamptz(3)
+
+  user                   User             @relation(fields: [userId], references: [id], onDelete: Restrict)
+  principalLedgerAccount LedgerAccount    @relation(fields: [userId, principalLedgerAcctId], references: [userId, id], onDelete: Restrict)
+  creditCard             CreditCard?      @relation(fields: [userId, creditCardId], references: [userId, id], onDelete: Restrict)
+  bankAccount            BankAccount?     @relation(fields: [userId, bankAccountId], references: [userId, id], onDelete: Restrict)
+  convertedFromEntry     JournalEntry?    @relation("EmiConvertedFromEntry", fields: [userId, convertedFromEntryId], references: [userId, id], onDelete: Restrict)
+  initialEntry           JournalEntry?    @relation("EmiInitialEntry", fields: [userId, initialEntryId], references: [userId, id], onDelete: Restrict)
+  foreclosureEntry       JournalEntry?    @relation("EmiForeclosureEntry", fields: [userId, foreclosureEntryId], references: [userId, id], onDelete: Restrict)
+  installments           EmiInstallment[]
+
+  @@unique([userId, id])
+  @@unique([userId, principalLedgerAcctId])
+  @@unique([userId, initialEntryId])
+  @@unique([userId, foreclosureEntryId])
+  @@index([userId, status])
+  @@index([userId, creditCardId, status])
+  @@index([userId, convertedFromEntryId])
+}
+
+model EmiInstallment {
+  id             String            @id @default(uuid()) @db.Uuid
+  userId         String            @db.Uuid
+  emiPlanId      String            @db.Uuid
+  installmentNo  Int
+  dueDate        DateTime          @db.Date
+  principalPaise BigInt
+  interestPaise  BigInt
+  gstPaise       BigInt
+  totalPaise     BigInt
+  status         InstallmentStatus @default(SCHEDULED)
+  journalEntryId String?           @unique @db.Uuid
+  postedAt       DateTime?         @db.Timestamptz(3)
+
+  user         User          @relation(fields: [userId], references: [id], onDelete: Restrict)
+  emiPlan      EmiPlan       @relation(fields: [userId, emiPlanId], references: [userId, id], onDelete: Restrict)
+  journalEntry JournalEntry? @relation("EmiInstallmentEntry", fields: [userId, journalEntryId], references: [userId, id], onDelete: Restrict)
+
+  @@unique([userId, id])
+  @@unique([emiPlanId, installmentNo])
+  @@unique([userId, journalEntryId])
+  @@index([userId, status, dueDate])
+}
+
+model Subscription {
+  id               String             @id @default(uuid()) @db.Uuid
+  userId           String             @db.Uuid
+  name             String             @db.VarChar(120)
+  amountPaise      BigInt
+  cadence          RecurrenceCadence
+  customDays       Int?
+  anchorDay        Int
+  nextDueDate      DateTime           @db.Date
+  categoryId       String             @db.Uuid
+  bankAccountId    String?            @db.Uuid
+  creditCardId     String?            @db.Uuid
+  reminderLeadDays Int                @default(3)
+  status           SubscriptionStatus @default(ACTIVE)
+  createdAt        DateTime           @default(now()) @db.Timestamptz(3)
+  updatedAt        DateTime           @updatedAt @db.Timestamptz(3)
+
+  user        User                  @relation(fields: [userId], references: [id], onDelete: Restrict)
+  category    Category              @relation(fields: [userId, categoryId], references: [userId, id], onDelete: Restrict)
+  bankAccount BankAccount?          @relation(fields: [userId, bankAccountId], references: [userId, id], onDelete: Restrict)
+  creditCard  CreditCard?           @relation(fields: [userId, creditCardId], references: [userId, id], onDelete: Restrict)
+  payments    SubscriptionPayment[]
+
+  @@unique([userId, id])
+  @@index([userId, status, nextDueDate])
+}
+
+model SubscriptionPayment {
+  id                String   @id @default(uuid()) @db.Uuid
+  userId            String   @db.Uuid
+  subscriptionId    String   @db.Uuid
+  billingDate       DateTime @db.Date
+  journalEntryId    String   @unique @db.Uuid
+  reversedByEntryId String?  @db.Uuid
+  createdAt         DateTime @default(now()) @db.Timestamptz(3)
+
+  user         User          @relation(fields: [userId], references: [id], onDelete: Restrict)
+  subscription Subscription  @relation(fields: [userId, subscriptionId], references: [userId, id], onDelete: Restrict)
+  journalEntry JournalEntry  @relation("SubscriptionPaymentEntry", fields: [userId, journalEntryId], references: [userId, id], onDelete: Restrict)
+  reversedBy   JournalEntry? @relation("ReversalEntrySubPayments", fields: [userId, reversedByEntryId], references: [userId, id], onDelete: Restrict)
+
+  @@unique([userId, id])
+  @@unique([userId, journalEntryId])
+  @@index([userId, subscriptionId, billingDate])
+  @@index([userId, reversedByEntryId])
+}
+
+model Reminder {
+  id                String         @id @default(uuid()) @db.Uuid
+  userId            String         @db.Uuid
+  type              ReminderType
+  title             String         @db.VarChar(160)
+  body              String?        @db.VarChar(500)
+  relatedEntityType String?        @db.VarChar(40)
+  relatedId         String?        @db.Uuid
+  dueDate           DateTime       @db.Date
+  remindAt          DateTime       @db.Timestamptz(3)
+  dedupKey          String?        @db.VarChar(160)
+  status            ReminderStatus @default(PENDING)
+  completedAt       DateTime?      @db.Timestamptz(3)
+  createdAt         DateTime       @default(now()) @db.Timestamptz(3)
+  updatedAt         DateTime       @updatedAt @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  @@unique([userId, id])
+  @@unique([userId, dedupKey])
+  @@index([userId, status, remindAt])
+}
+
+model NetWorthSnapshot {
+  id                    String   @id @default(uuid()) @db.Uuid
+  userId                String   @db.Uuid
+  snapshotDate          DateTime @db.Date
+  totalAssetsPaise      BigInt
+  totalLiabilitiesPaise BigInt
+  netWorthPaise         BigInt
+  breakdownJson         Json
+  createdAt             DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt             DateTime @updatedAt @db.Timestamptz(3)
+
+  user User @relation(fields: [userId], references: [id], onDelete: Restrict)
+
+  @@unique([userId, id])
+  @@unique([userId, snapshotDate])
 }

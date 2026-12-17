@@ -59,6 +59,48 @@ export class CreditCardsRepository {
     return new Map(rows.map((r) => [r.ledgerAccountId, r.netOutstanding]));
   }
 
+  async computeActiveEmiPrincipalByCardMap(
+    userId: string,
+    creditCardIds: string[],
+    db: PrismaClient | Prisma.TransactionClient = this.prisma,
+  ): Promise<Map<string, bigint>> {
+    if (creditCardIds.length === 0) {
+      return new Map();
+    }
+    const rows = await db.$queryRaw<Array<{ creditCardId: string; totalRemaining: bigint }>>`
+      SELECT
+        "creditCardId",
+        COALESCE(SUM("remainingPrincipalPaise"), 0)::bigint AS "totalRemaining"
+      FROM "EmiPlan"
+      WHERE "userId" = ${userId}::uuid
+        AND "creditCardId" = ANY(${creditCardIds}::uuid[])
+        AND status = 'ACTIVE'
+      GROUP BY "creditCardId"
+    `;
+    return new Map(rows.map((r) => [r.creditCardId, r.totalRemaining]));
+  }
+
+  async getActiveEmiPrincipalForCardInTx(
+    tx: Prisma.TransactionClient,
+    userId: string,
+    creditCardId: string,
+  ): Promise<bigint> {
+    const rows = await tx.$queryRaw<Array<{ remainingPrincipalPaise: bigint }>>`
+      SELECT "remainingPrincipalPaise"
+      FROM "EmiPlan"
+      WHERE "userId" = ${userId}::uuid
+        AND "creditCardId" = ${creditCardId}::uuid
+        AND status = 'ACTIVE'
+      ORDER BY id ASC
+      FOR UPDATE
+    `;
+    let total = 0n;
+    for (const row of rows) {
+      total += row.remainingPrincipalPaise;
+    }
+    return total;
+  }
+
   async syncOverdueStatements(
     db: PrismaClient | Prisma.TransactionClient,
     userId: string,

@@ -19,6 +19,9 @@ export const TRANSACTION_KINDS = [
   "OPENING_BALANCE",
   "ADJUSTMENT",
   "REVERSAL",
+  "EMI_CONVERSION",
+  "EMI_INSTALLMENT",
+  "EMI_FORECLOSURE",
 ] as const;
 export type TransactionKind = (typeof TRANSACTION_KINDS)[number];
 

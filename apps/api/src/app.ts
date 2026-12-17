@@ -16,10 +16,18 @@ import { AuthService } from "./modules/auth/auth.service.js";
 import { CategoriesController } from "./modules/categories/categories.controller.js";
 import { createCategoriesRouter } from "./modules/categories/categories.routes.js";
 import { CategoriesService } from "./modules/categories/categories.service.js";
+import { BudgetsController } from "./modules/budgets/budgets.controller.js";
+import { BudgetsRepository } from "./modules/budgets/budgets.repository.js";
+import { createBudgetsRouter } from "./modules/budgets/budgets.routes.js";
+import { BudgetsService } from "./modules/budgets/budgets.service.js";
 import { CreditCardsController } from "./modules/credit-cards/credit-cards.controller.js";
 import { CreditCardsRepository } from "./modules/credit-cards/credit-cards.repository.js";
 import { createCreditCardsRouter } from "./modules/credit-cards/credit-cards.routes.js";
 import { CreditCardsService } from "./modules/credit-cards/credit-cards.service.js";
+import { EmiController } from "./modules/emis/emis.controller.js";
+import { EmiRepository } from "./modules/emis/emis.repository.js";
+import { createEmisRouter } from "./modules/emis/emis.routes.js";
+import { EmiService } from "./modules/emis/emis.service.js";
 import { LedgerController } from "./modules/ledger/ledger.controller.js";
 import { LedgerRepository } from "./modules/ledger/ledger.repository.js";
 import { createLedgerRouter, createTransactionRouter } from "./modules/ledger/ledger.routes.js";
@@ -99,9 +107,21 @@ export function createApp(options: AppOptions): Express {
   const savingsGoalsService = new SavingsGoalsService(prisma);
   const savingsGoalsController = new SavingsGoalsController(savingsGoalsService);
 
+  const budgetsRepo = new BudgetsRepository(prisma);
+  const budgetsService = new BudgetsService(prisma, budgetsRepo, ledgerService);
+  const budgetsController = new BudgetsController(budgetsService);
+
   const creditCardsRepo = new CreditCardsRepository(prisma);
   const creditCardsService = new CreditCardsService(prisma, creditCardsRepo, ledgerService);
   const creditCardsController = new CreditCardsController(creditCardsService);
+
+  const emiRepo = new EmiRepository(prisma);
+  const emiService = new EmiService(prisma, emiRepo, ledgerService, creditCardsService);
+  const emiController = new EmiController(emiService);
+
+  ledgerService.registerReversalSideEffectHandler(async (tx, params) => {
+    await emiService.handleEntryReversalInTx(tx, params);
+  });
 
   ledgerService.registerReversalSideEffectHandler(async (tx, params) => {
     await creditCardsService.handleEntryReversalInTx(tx, params);
@@ -110,7 +130,9 @@ export function createApp(options: AppOptions): Express {
   app.use("/api/v1/auth", createAuthRouter(authController, requireAuth, options.authRateLimitMax));
   app.use("/api/v1/accounts", createAccountsRouter(accountsController, requireAuth));
   app.use("/api/v1/credit-cards", createCreditCardsRouter(creditCardsController, requireAuth));
+  app.use("/api/v1/emis", createEmisRouter(emiController, requireAuth));
   app.use("/api/v1/categories", createCategoriesRouter(categoriesController, requireAuth));
+  app.use("/api/v1/budgets", createBudgetsRouter(budgetsController, requireAuth));
   app.use("/api/v1/savings-goals", createSavingsGoalsRouter(savingsGoalsController, requireAuth));
   app.use("/api/v1/transactions", createTransactionRouter(ledgerController, requireAuth));
   app.use("/api/v1/ledger", createLedgerRouter(ledgerController, requireAuth));

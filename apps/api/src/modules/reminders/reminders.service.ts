@@ -9,6 +9,7 @@ import {
   toIstCalendarDate,
 } from "@rupee-ledger/shared";
 import { ConflictError, NotFoundError, ValidationError } from "../../common/errors/app-error.js";
+import type { LedgerService } from "../ledger/ledger.service.js";
 import {
   NoopLocalNotificationDispatcher,
   type ReminderNotificationDispatcher,
@@ -39,6 +40,7 @@ export class RemindersService {
     private readonly prisma: PrismaClient,
     private readonly repo: RemindersRepository,
     private readonly notificationDispatcher: ReminderNotificationDispatcher = new NoopLocalNotificationDispatcher(),
+    private readonly ledgerService?: LedgerService,
   ) {}
 
   private parseDateOrThrow(dateStr: string, fieldName: string): Date {
@@ -256,12 +258,16 @@ export class RemindersService {
     return this.serializeReminder(reminder, todayIst);
   }
 
-  async createReminder(userId: string, input: CreateReminderInput): Promise<SerializedReminder> {
+  async createReminder(
+    userId: string,
+    input: CreateReminderInput,
+    idempotencyKey?: string,
+  ): Promise<{ reminder: SerializedReminder; replayed: boolean }> {
     const todayIst = toIstCalendarDate(new Date());
     const dueDate = this.parseDateOrThrow(input.dueDate, "dueDate");
     const remindAt = input.remindAt ? new Date(input.remindAt) : istDateAtTimeToUtc(dueDate, 9, 0);
 
-    const created = await this.prisma.$transaction(async (tx) => {
+    const runInTx = async (tx: Prisma.TransactionClient) => {
       if (input.relatedEntityType && input.relatedId) {
         await this.repo.validatePolymorphicTargetInTx(
           tx,
@@ -300,10 +306,26 @@ export class RemindersService {
         },
       });
 
-      return reminder;
-    });
+      return this.serializeReminder(reminder, todayIst);
+    };
 
-    return this.serializeReminder(created, todayIst);
+    if (idempotencyKey && this.ledgerService) {
+      const res = await this.ledgerService.runIdempotent({
+        userId,
+        idempotencyKey,
+        method: "POST",
+        path: "/api/v1/reminders",
+        requestBody: input,
+        execute: async (tx) => {
+          const reminder = await runInTx(tx);
+          return { statusCode: 201, payload: reminder };
+        },
+      });
+      return { reminder: res.payload, replayed: res.replayed };
+    }
+
+    const reminder = await this.prisma.$transaction(runInTx);
+    return { reminder, replayed: false };
   }
 
   async updateReminder(

@@ -963,6 +963,119 @@ export class LedgerService {
   }
 
   /**
+   * Executes immutable reversal inside an caller-managed Prisma transaction.
+   */
+  async voidEntryInTx(
+    tx: Prisma.TransactionClient,
+    params: {
+      userId: string;
+      entryId: string;
+      reason?: string;
+      idempotencyKey?: string;
+    },
+  ): Promise<JournalEntryWithLines> {
+    const { userId, entryId, reason, idempotencyKey } = params;
+    const lockedOriginal = await this.repo.lockJournalEntryForUpdate(tx, userId, entryId);
+    if (!lockedOriginal) {
+      throw new NotFoundError("Transaction not found.");
+    }
+    if (lockedOriginal.kind === "REVERSAL") {
+      throw new ConflictError(
+        "CANNOT_REVERSE_REVERSAL",
+        "A reversal entry cannot itself be reversed.",
+      );
+    }
+
+    const existingReversal = await tx.journalEntry.findFirst({
+      where: { userId, reversesEntryId: entryId },
+      select: { id: true },
+    });
+    if (existingReversal) {
+      throw new ConflictError("ALREADY_REVERSED", "This transaction has already been reversed.");
+    }
+
+    // Prevent reversing an expense that still has active unreversed refunds
+    if (lockedOriginal.kind === "EXPENSE") {
+      const activeRefunds = await tx.$queryRaw<Array<{ cnt: bigint }>>`
+        SELECT COUNT(*)::bigint AS cnt
+        FROM "JournalEntry" je
+        LEFT JOIN "JournalEntry" rev
+          ON rev."reversesEntryId" = je.id AND rev."userId" = je."userId"
+        WHERE je."userId" = ${userId}::uuid
+          AND je."linkedRefundForId" = ${entryId}::uuid
+          AND je.kind = 'REFUND'
+          AND rev.id IS NULL
+      `;
+      if ((activeRefunds[0]?.cnt ?? 0n) > 0n) {
+        throw new ConflictError(
+          "HAS_ACTIVE_REFUNDS",
+          "Reverse linked refunds before reversing the original expense.",
+        );
+      }
+    }
+
+    const original = await this.repo.findEntryWithLinesInTx(tx, userId, entryId);
+    if (!original) {
+      throw new NotFoundError("Transaction not found.");
+    }
+
+    // Execute pre-reversal domain locks and guards BEFORE postEntryInTx locks LedgerAccounts
+    for (const preHandler of this.preReversalHandlers) {
+      await preHandler(tx, {
+        userId,
+        originalEntryId: original.id,
+        originalKind: original.kind,
+      });
+    }
+
+    const reversalLines = original.lines.map((line) => ({
+      ledgerAccountId: line.ledgerAccountId,
+      direction: line.direction === "DEBIT" ? ("CREDIT" as const) : ("DEBIT" as const),
+      amountPaise: line.amountPaise,
+    }));
+
+    const reversalEntry = await this.postEntryInTx(tx, {
+      userId,
+      kind: "REVERSAL",
+      occurredAt: new Date(),
+      description: reason
+        ? `Reversal (${reason}): ${original.description}`
+        : `Reversal of: ${original.description}`,
+      merchant: original.merchant,
+      notes: original.notes,
+      referenceNumber: original.referenceNumber,
+      adjustmentReason: reason ?? null,
+      reversesEntryId: original.id,
+      idempotencyKey: idempotencyKey ?? null,
+      allowArchivedAccounts: true,
+      skipBalanceCheck: true,
+      lines: reversalLines,
+    });
+
+    for (const handler of this.reversalHandlers) {
+      await handler(tx, {
+        userId,
+        originalEntryId: original.id,
+        originalKind: original.kind,
+        reversalEntryId: reversalEntry.id,
+      });
+    }
+
+    await tx.auditLog.create({
+      data: {
+        userId,
+        action: "TRANSACTION_REVERSED",
+        entityType: "JournalEntry",
+        entityId: original.id,
+        reason: reason ?? "User requested transaction reversal",
+        metadata: { reversalEntryId: reversalEntry.id },
+      },
+    });
+
+    return reversalEntry;
+  }
+
+  /**
    * Immutable reversal of a previously posted JournalEntry.
    * Original entry remains untouched and included in ledger sums.
    */
@@ -979,104 +1092,11 @@ export class LedgerService {
       path: `/api/v1/transactions/${entryId}/reverse`,
       requestBody: { entryId, reason: reason ?? null },
       execute: async (tx) => {
-        const lockedOriginal = await this.repo.lockJournalEntryForUpdate(tx, userId, entryId);
-        if (!lockedOriginal) {
-          throw new NotFoundError("Transaction not found.");
-        }
-        if (lockedOriginal.kind === "REVERSAL") {
-          throw new ConflictError(
-            "CANNOT_REVERSE_REVERSAL",
-            "A reversal entry cannot itself be reversed.",
-          );
-        }
-
-        const existingReversal = await tx.journalEntry.findFirst({
-          where: { userId, reversesEntryId: entryId },
-          select: { id: true },
-        });
-        if (existingReversal) {
-          throw new ConflictError(
-            "ALREADY_REVERSED",
-            "This transaction has already been reversed.",
-          );
-        }
-
-        // Prevent reversing an expense that still has active unreversed refunds
-        if (lockedOriginal.kind === "EXPENSE") {
-          const activeRefunds = await tx.$queryRaw<Array<{ cnt: bigint }>>`
-            SELECT COUNT(*)::bigint AS cnt
-            FROM "JournalEntry" je
-            LEFT JOIN "JournalEntry" rev
-              ON rev."reversesEntryId" = je.id AND rev."userId" = je."userId"
-            WHERE je."userId" = ${userId}::uuid
-              AND je."linkedRefundForId" = ${entryId}::uuid
-              AND je.kind = 'REFUND'
-              AND rev.id IS NULL
-          `;
-          if ((activeRefunds[0]?.cnt ?? 0n) > 0n) {
-            throw new ConflictError(
-              "HAS_ACTIVE_REFUNDS",
-              "Reverse linked refunds before reversing the original expense.",
-            );
-          }
-        }
-
-        const original = await this.repo.findEntryWithLinesInTx(tx, userId, entryId);
-        if (!original) {
-          throw new NotFoundError("Transaction not found.");
-        }
-
-        // Execute pre-reversal domain locks and guards BEFORE postEntryInTx locks LedgerAccounts
-        for (const preHandler of this.preReversalHandlers) {
-          await preHandler(tx, {
-            userId,
-            originalEntryId: original.id,
-            originalKind: original.kind,
-          });
-        }
-
-        const reversalLines = original.lines.map((line) => ({
-          ledgerAccountId: line.ledgerAccountId,
-          direction: line.direction === "DEBIT" ? ("CREDIT" as const) : ("DEBIT" as const),
-          amountPaise: line.amountPaise,
-        }));
-
-        const reversalEntry = await this.postEntryInTx(tx, {
+        const reversalEntry = await this.voidEntryInTx(tx, {
           userId,
-          kind: "REVERSAL",
-          occurredAt: new Date(),
-          description: reason
-            ? `Reversal (${reason}): ${original.description}`
-            : `Reversal of: ${original.description}`,
-          merchant: original.merchant,
-          notes: original.notes,
-          referenceNumber: original.referenceNumber,
-          adjustmentReason: reason ?? null,
-          reversesEntryId: original.id,
-          idempotencyKey: idempotencyKey ?? null,
-          allowArchivedAccounts: true,
-          skipBalanceCheck: true,
-          lines: reversalLines,
-        });
-
-        for (const handler of this.reversalHandlers) {
-          await handler(tx, {
-            userId,
-            originalEntryId: original.id,
-            originalKind: original.kind,
-            reversalEntryId: reversalEntry.id,
-          });
-        }
-
-        await tx.auditLog.create({
-          data: {
-            userId,
-            action: "TRANSACTION_REVERSED",
-            entityType: "JournalEntry",
-            entityId: original.id,
-            reason: reason ?? "User requested transaction reversal",
-            metadata: { reversalEntryId: reversalEntry.id },
-          },
+          entryId,
+          reason,
+          idempotencyKey,
         });
 
         return {

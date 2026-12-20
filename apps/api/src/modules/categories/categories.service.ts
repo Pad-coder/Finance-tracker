@@ -1,5 +1,6 @@
-import type { Category, PrismaClient } from "@prisma/client";
+import type { Category, Prisma, PrismaClient } from "@prisma/client";
 import { ConflictError, ForbiddenError, NotFoundError } from "../../common/errors/app-error.js";
+import type { LedgerService } from "../ledger/ledger.service.js";
 import type {
   CreateCategoryInput,
   ListCategoriesQuery,
@@ -35,7 +36,10 @@ function serializeCategory(cat: Category): SerializedCategory {
 }
 
 export class CategoriesService {
-  constructor(private readonly prisma: PrismaClient) {}
+  constructor(
+    private readonly prisma: PrismaClient,
+    private readonly ledgerService?: LedgerService,
+  ) {}
 
   async listCategories(userId: string, query: ListCategoriesQuery) {
     const where = {
@@ -71,22 +75,26 @@ export class CategoriesService {
     return serializeCategory(category);
   }
 
-  async createCategory(userId: string, input: CreateCategoryInput): Promise<SerializedCategory> {
-    const existing = await this.prisma.category.findFirst({
-      where: {
-        userId,
-        kind: input.kind,
-        name: { equals: input.name, mode: "insensitive" },
-      },
-    });
-    if (existing) {
-      throw new ConflictError(
-        "CATEGORY_ALREADY_EXISTS",
-        `A ${input.kind.toLowerCase()} category named "${input.name}" already exists.`,
-      );
-    }
+  async createCategory(
+    userId: string,
+    input: CreateCategoryInput,
+    idempotencyKey?: string,
+  ): Promise<{ category: SerializedCategory; replayed: boolean }> {
+    const runInTx = async (tx: Prisma.TransactionClient) => {
+      const existing = await tx.category.findFirst({
+        where: {
+          userId,
+          kind: input.kind,
+          name: { equals: input.name, mode: "insensitive" },
+        },
+      });
+      if (existing) {
+        throw new ConflictError(
+          "CATEGORY_ALREADY_EXISTS",
+          `A ${input.kind.toLowerCase()} category named "${input.name}" already exists.`,
+        );
+      }
 
-    const created = await this.prisma.$transaction(async (tx) => {
       const ledgerAccount = await tx.ledgerAccount.create({
         data: {
           userId,
@@ -96,7 +104,7 @@ export class CategoriesService {
         },
       });
 
-      return tx.category.create({
+      const created = await tx.category.create({
         data: {
           userId,
           ledgerAccountId: ledgerAccount.id,
@@ -107,9 +115,27 @@ export class CategoriesService {
           isSystem: false,
         },
       });
-    });
 
-    return serializeCategory(created);
+      return serializeCategory(created);
+    };
+
+    if (idempotencyKey && this.ledgerService) {
+      const res = await this.ledgerService.runIdempotent({
+        userId,
+        idempotencyKey,
+        method: "POST",
+        path: "/api/v1/categories",
+        requestBody: input,
+        execute: async (tx) => {
+          const category = await runInTx(tx);
+          return { statusCode: 201, payload: category };
+        },
+      });
+      return { category: res.payload, replayed: res.replayed };
+    }
+
+    const category = await this.prisma.$transaction(runInTx);
+    return { category, replayed: false };
   }
 
   async updateCategory(

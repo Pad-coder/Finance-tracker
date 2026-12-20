@@ -7,5 +7,6 @@ build/
 *.log
 coverage/
 .turbo/
+.expo/
 .DS_Store
 Thumbs.db

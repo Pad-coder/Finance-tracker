@@ -637,7 +637,7 @@ export class CreditCardsService {
    * generated statements, propagating ROLLOVER_SETTLEMENT onto newer statements that already
    * absorbed an earlier statement's unpaid closing balance.
    */
-  private async allocateSettlementInTx(
+  async allocateSettlementInTx(
     tx: Prisma.TransactionClient,
     params: {
       userId: string;

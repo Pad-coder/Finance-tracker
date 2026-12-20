@@ -1,4 +1,4 @@
-import type { PrismaClient, SavingsGoal } from "@prisma/client";
+import type { Prisma, PrismaClient, SavingsGoal } from "@prisma/client";
 import {
   paiseToString,
   parseCalendarDateString,
@@ -9,6 +9,7 @@ import {
   InsufficientBalanceError,
   NotFoundError,
 } from "../../common/errors/app-error.js";
+import type { LedgerService } from "../ledger/ledger.service.js";
 import type {
   CreateAllocationInput,
   CreateSavingsGoalInput,
@@ -32,7 +33,10 @@ export interface SerializedSavingsGoal {
 }
 
 export class SavingsGoalsService {
-  constructor(private readonly prisma: PrismaClient) {}
+  constructor(
+    private readonly prisma: PrismaClient,
+    private readonly ledgerService?: LedgerService,
+  ) {}
 
   private serializeGoal(goal: SavingsGoal, allocatedPaise: bigint): SerializedSavingsGoal {
     const clampedBps =
@@ -118,35 +122,59 @@ export class SavingsGoalsService {
     return this.serializeGoal(goal, allocatedMap.get(goal.id) ?? 0n);
   }
 
-  async createGoal(userId: string, input: CreateSavingsGoalInput): Promise<SerializedSavingsGoal> {
+  async createGoal(
+    userId: string,
+    input: CreateSavingsGoalInput,
+    idempotencyKey?: string,
+  ): Promise<{ goal: SerializedSavingsGoal; replayed: boolean }> {
     const targetAmountPaise = parsePositivePaiseString(input.targetAmountPaise);
     const targetDate = input.targetDate ? parseCalendarDateString(input.targetDate) : null;
 
-    if (input.linkedAccountId) {
-      const account = await this.prisma.bankAccount.findFirst({
-        where: { id: input.linkedAccountId, userId },
-        select: { id: true, isArchived: true },
+    const runInTx = async (tx: Prisma.TransactionClient) => {
+      if (input.linkedAccountId) {
+        const account = await tx.bankAccount.findFirst({
+          where: { id: input.linkedAccountId, userId },
+          select: { id: true, isArchived: true },
+        });
+        if (!account) {
+          throw new NotFoundError("Linked bank account not found.");
+        }
+        if (account.isArchived) {
+          throw new ConflictError("ACCOUNT_ARCHIVED", "Cannot link goal to an archived account.");
+        }
+      }
+
+      const goal = await tx.savingsGoal.create({
+        data: {
+          userId,
+          name: input.name,
+          targetAmountPaise,
+          targetDate,
+          description: input.description ?? null,
+          linkedAccountId: input.linkedAccountId ?? null,
+        },
       });
-      if (!account) {
-        throw new NotFoundError("Linked bank account not found.");
-      }
-      if (account.isArchived) {
-        throw new ConflictError("ACCOUNT_ARCHIVED", "Cannot link goal to an archived account.");
-      }
+
+      return this.serializeGoal(goal, 0n);
+    };
+
+    if (idempotencyKey && this.ledgerService) {
+      const res = await this.ledgerService.runIdempotent({
+        userId,
+        idempotencyKey,
+        method: "POST",
+        path: "/api/v1/savings-goals",
+        requestBody: input,
+        execute: async (tx) => {
+          const goal = await runInTx(tx);
+          return { statusCode: 201, payload: goal };
+        },
+      });
+      return { goal: res.payload, replayed: res.replayed };
     }
 
-    const goal = await this.prisma.savingsGoal.create({
-      data: {
-        userId,
-        name: input.name,
-        targetAmountPaise,
-        targetDate,
-        description: input.description ?? null,
-        linkedAccountId: input.linkedAccountId ?? null,
-      },
-    });
-
-    return this.serializeGoal(goal, 0n);
+    const goal = await this.prisma.$transaction(runInTx);
+    return { goal, replayed: false };
   }
 
   async updateGoal(
@@ -217,10 +245,11 @@ export class SavingsGoalsService {
     userId: string,
     goalId: string,
     input: CreateAllocationInput,
-  ): Promise<SerializedSavingsGoal> {
+    idempotencyKey?: string,
+  ): Promise<{ goal: SerializedSavingsGoal; replayed: boolean }> {
     const amountPaise = parsePositivePaiseString(input.amountPaise);
 
-    const { goal, newAllocated } = await this.prisma.$transaction(async (tx) => {
+    const runInTx = async (tx: Prisma.TransactionClient) => {
       const lockedGoals = await tx.$queryRaw<SavingsGoal[]>`
         SELECT *
         FROM "SavingsGoal"
@@ -287,14 +316,36 @@ export class SavingsGoalsService {
         },
       });
 
+      // Touch parent goal updatedAt so incremental /sync/pull detects allocated balance changes
+      const touchedGoal = await tx.savingsGoal.update({
+        where: { id: existing.id },
+        data: { updatedAt: new Date() },
+      });
+
       const updatedTotal =
         input.direction === "ALLOCATE"
           ? currentAllocated + amountPaise
           : currentAllocated - amountPaise;
 
-      return { goal: existing, newAllocated: updatedTotal };
-    });
+      return this.serializeGoal(touchedGoal, updatedTotal);
+    };
 
-    return this.serializeGoal(goal, newAllocated);
+    if (idempotencyKey && this.ledgerService) {
+      const res = await this.ledgerService.runIdempotent({
+        userId,
+        idempotencyKey,
+        method: "POST",
+        path: `/api/v1/savings-goals/${goalId}/allocations`,
+        requestBody: input,
+        execute: async (tx) => {
+          const goal = await runInTx(tx);
+          return { statusCode: 201, payload: goal };
+        },
+      });
+      return { goal: res.payload, replayed: res.replayed };
+    }
+
+    const goal = await this.prisma.$transaction(runInTx);
+    return { goal, replayed: false };
   }
 }

@@ -1,4 +1,5 @@
 import type { Request, Response } from "express";
+import { readIdempotencyKey } from "../../common/utils/idempotency.js";
 import { sendSuccess } from "../../common/utils/response.js";
 import { getAuthPrincipal } from "../../middleware/auth.js";
 import type {
@@ -8,11 +9,6 @@ import type {
   UpdateSubscriptionInput,
 } from "./subscriptions.schema.js";
 import { SubscriptionsService } from "./subscriptions.service.js";
-
-function readIdempotencyKey(req: Request): string | undefined {
-  const raw = req.headers["idempotency-key"];
-  return typeof raw === "string" && raw.trim().length > 0 ? raw.trim() : undefined;
-}
 
 export class SubscriptionsController {
   constructor(private readonly service: SubscriptionsService) {}
@@ -33,8 +29,10 @@ export class SubscriptionsController {
   create = async (req: Request, res: Response): Promise<void> => {
     const { userId } = getAuthPrincipal(req);
     const body = req.body as CreateSubscriptionInput;
-    const result = await this.service.createSubscription(userId, body);
-    sendSuccess(res, result, 201);
+    const result = await this.service.createSubscription(userId, body, readIdempotencyKey(req));
+    sendSuccess(res, result.subscription, result.replayed ? 200 : 201, {
+      replayed: result.replayed,
+    });
   };
 
   update = async (req: Request, res: Response): Promise<void> => {

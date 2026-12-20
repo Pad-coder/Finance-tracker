@@ -1,4 +1,5 @@
 import type { Request, Response } from "express";
+import { readIdempotencyKey } from "../../common/utils/idempotency.js";
 import { sendSuccess } from "../../common/utils/response.js";
 import { getAuthPrincipal } from "../../middleware/auth.js";
 import type {
@@ -28,8 +29,8 @@ export class SavingsGoalsController {
   create = async (req: Request, res: Response): Promise<void> => {
     const { userId } = getAuthPrincipal(req);
     const body = req.body as CreateSavingsGoalInput;
-    const result = await this.service.createGoal(userId, body);
-    sendSuccess(res, result, 201);
+    const result = await this.service.createGoal(userId, body, readIdempotencyKey(req));
+    sendSuccess(res, result.goal, result.replayed ? 200 : 201, { replayed: result.replayed });
   };
 
   update = async (req: Request, res: Response): Promise<void> => {
@@ -48,7 +49,12 @@ export class SavingsGoalsController {
   allocate = async (req: Request, res: Response): Promise<void> => {
     const { userId } = getAuthPrincipal(req);
     const body = req.body as CreateAllocationInput;
-    const result = await this.service.recordAllocation(userId, String(req.params.id), body);
-    sendSuccess(res, result, 201);
+    const result = await this.service.recordAllocation(
+      userId,
+      String(req.params.id),
+      body,
+      readIdempotencyKey(req),
+    );
+    sendSuccess(res, result.goal, result.replayed ? 200 : 201, { replayed: result.replayed });
   };
 }

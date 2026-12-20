@@ -1,0 +1,7 @@
+# Auto-generated / local-only files
+apps/mobile/expo-env.d.ts
+.expo/
+node_modules/
+dist/
+build/
+coverage/

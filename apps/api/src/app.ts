@@ -33,6 +33,10 @@ import { EmiController } from "./modules/emis/emis.controller.js";
 import { EmiRepository } from "./modules/emis/emis.repository.js";
 import { createEmisRouter } from "./modules/emis/emis.routes.js";
 import { EmiService } from "./modules/emis/emis.service.js";
+import { ImportsController } from "./modules/imports/imports.controller.js";
+import { ImportsRepository } from "./modules/imports/imports.repository.js";
+import { createImportsRouter } from "./modules/imports/imports.routes.js";
+import { ImportsService } from "./modules/imports/imports.service.js";
 import { LedgerController } from "./modules/ledger/ledger.controller.js";
 import { LedgerRepository } from "./modules/ledger/ledger.repository.js";
 import { createLedgerRouter, createTransactionRouter } from "./modules/ledger/ledger.routes.js";
@@ -49,12 +53,17 @@ import { SubscriptionsController } from "./modules/subscriptions/subscriptions.c
 import { SubscriptionsRepository } from "./modules/subscriptions/subscriptions.repository.js";
 import { createSubscriptionsRouter } from "./modules/subscriptions/subscriptions.routes.js";
 import { SubscriptionsService } from "./modules/subscriptions/subscriptions.service.js";
+import { SyncController } from "./modules/sync/sync.controller.js";
+import { SyncRepository } from "./modules/sync/sync.repository.js";
+import { createSyncRouter } from "./modules/sync/sync.routes.js";
+import { SyncService } from "./modules/sync/sync.service.js";
 
 export interface AppOptions {
   prisma: PrismaClient;
   pool?: pg.Pool;
   env: AppEnv;
   authRateLimitMax?: number;
+  importsRateLimitMax?: number;
 }
 
 export function createApp(options: AppOptions): Express {
@@ -83,7 +92,15 @@ export function createApp(options: AppOptions): Express {
     }),
   );
 
-  app.use(express.json({ limit: "100kb" }));
+  const defaultJsonParser = express.json({ limit: "100kb" });
+  app.use((req, res, next) => {
+    // Allow dedicated 2 MB JSON parser strictly on CSV preview/commit endpoints
+    if (req.path === "/api/v1/imports/csv/preview" || req.path === "/api/v1/imports/csv/commit") {
+      next();
+      return;
+    }
+    defaultJsonParser(req, res, next);
+  });
 
   // Public health check
   app.get("/health", async (_req, res) => {
@@ -116,10 +133,10 @@ export function createApp(options: AppOptions): Express {
   const accountsService = new AccountsService(prisma, ledgerService);
   const accountsController = new AccountsController(accountsService);
 
-  const categoriesService = new CategoriesService(prisma);
+  const categoriesService = new CategoriesService(prisma, ledgerService);
   const categoriesController = new CategoriesController(categoriesService);
 
-  const savingsGoalsService = new SavingsGoalsService(prisma);
+  const savingsGoalsService = new SavingsGoalsService(prisma, ledgerService);
   const savingsGoalsController = new SavingsGoalsController(savingsGoalsService);
 
   const budgetsRepo = new BudgetsRepository(prisma);
@@ -148,12 +165,21 @@ export function createApp(options: AppOptions): Express {
     prisma,
     remindersRepo,
     new NoopLocalNotificationDispatcher(),
+    ledgerService,
   );
   const remindersController = new RemindersController(remindersService);
 
   const analyticsRepo = new AnalyticsRepository(prisma, pool);
   const analyticsService = new AnalyticsService(analyticsRepo, budgetsService);
   const analyticsController = new AnalyticsController(analyticsService);
+
+  const syncRepo = new SyncRepository(prisma);
+  const syncService = new SyncService(syncRepo);
+  const syncController = new SyncController(syncService);
+
+  const importsRepo = new ImportsRepository(prisma);
+  const importsService = new ImportsService(prisma, importsRepo, ledgerService, creditCardsService);
+  const importsController = new ImportsController(importsService);
 
   ledgerService.registerPreReversalHandler(async (tx, params) => {
     await emiService.handlePreReversalInTx(tx, params);
@@ -181,6 +207,11 @@ export function createApp(options: AppOptions): Express {
   app.use("/api/v1/subscriptions", createSubscriptionsRouter(subscriptionsController, requireAuth));
   app.use("/api/v1/reminders", createRemindersRouter(remindersController, requireAuth));
   app.use("/api/v1/analytics", createAnalyticsRouter(analyticsController, requireAuth));
+  app.use("/api/v1/sync", createSyncRouter(syncController, requireAuth));
+  app.use(
+    "/api/v1/imports",
+    createImportsRouter(importsController, requireAuth, options.importsRateLimitMax),
+  );
   app.use("/api/v1/categories", createCategoriesRouter(categoriesController, requireAuth));
   app.use("/api/v1/budgets", createBudgetsRouter(budgetsController, requireAuth));
   app.use("/api/v1/savings-goals", createSavingsGoalsRouter(savingsGoalsController, requireAuth));

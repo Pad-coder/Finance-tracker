@@ -116,12 +116,13 @@ export class SubscriptionsService {
   async createSubscription(
     userId: string,
     input: CreateSubscriptionInput,
-  ): Promise<SerializedSubscriptionDetail> {
+    idempotencyKey?: string,
+  ): Promise<{ subscription: SerializedSubscriptionDetail; replayed: boolean }> {
     const amountPaise = parsePositivePaiseString(input.amountPaise);
     const nextDueDate = this.parseDateOrThrow(input.nextDueDate, "nextDueDate");
     const anchorDay = input.anchorDay ?? nextDueDate.getUTCDate();
 
-    const created = await this.prisma.$transaction(async (tx) => {
+    const runInTx = async (tx: Prisma.TransactionClient) => {
       const category = await tx.category.findFirst({
         where: { id: input.categoryId, userId },
         select: { id: true, kind: true, isArchived: true },
@@ -192,10 +193,26 @@ export class SubscriptionsService {
       if (!hydrated) {
         throw new NotFoundError("Subscription not found after creation.");
       }
-      return hydrated;
-    });
+      return this.serializeDetail(hydrated);
+    };
 
-    return this.serializeDetail(created);
+    if (idempotencyKey) {
+      const res = await this.ledgerService.runIdempotent({
+        userId,
+        idempotencyKey,
+        method: "POST",
+        path: "/api/v1/subscriptions",
+        requestBody: input,
+        execute: async (tx) => {
+          const subscription = await runInTx(tx);
+          return { statusCode: 201, payload: subscription };
+        },
+      });
+      return { subscription: res.payload, replayed: res.replayed };
+    }
+
+    const subscription = await this.prisma.$transaction(runInTx);
+    return { subscription, replayed: false };
   }
 
   async updateSubscription(

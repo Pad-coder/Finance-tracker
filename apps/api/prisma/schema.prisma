@@ -144,6 +144,35 @@ enum ReminderStatus {
 }
 
 // ==========================================
+// ENUMS (PHASE 5)
+// ==========================================
+
+enum ImportSourceType {
+  ANDROID_SMS
+  SHARE_TEXT
+  CSV_BANK
+  CSV_CREDIT_CARD
+}
+
+enum ImportBatchStatus {
+  PREVIEWED
+  PROCESSING
+  COMPLETED
+  PARTIAL_FAILED
+  FAILED
+}
+
+enum ImportCandidateStatus {
+  PENDING
+  NEEDS_REVIEW
+  POSSIBLE_DUPLICATE
+  DUPLICATE_EXACT
+  POSTED
+  MERGED
+  REJECTED
+}
+
+// ==========================================
 // 1. IDENTITY & SESSIONS
 // ==========================================
 
@@ -182,6 +211,8 @@ model User {
   reminders              Reminder[]
   reminderDeviceCursors  ReminderDeviceCursor[]
   netWorthSnapshots      NetWorthSnapshot[]
+  importBatches          ImportBatch[]
+  importCandidates       ImportCandidate[]
 }
 
 model Session {
@@ -283,13 +314,19 @@ model JournalEntry {
   reversedEmiPayments    EmiInstallmentPayment[]      @relation("ReversalEntryEmiPayments")
   subscriptionPayment    SubscriptionPayment?         @relation("SubscriptionPaymentEntry")
   reversedSubPayments   SubscriptionPayment[]        @relation("ReversalEntrySubPayments")
+  suspectedImportCandidates ImportCandidate[]        @relation("CandidateSuspectedDup")
+  postedImportCandidate     ImportCandidate?         @relation("CandidatePostedEntry")
+  originalImportCandidates  ImportCandidate[]        @relation("CandidateOriginalEntry")
 
   @@unique([userId, id])
   @@unique([userId, idempotencyKey])
   @@unique([userId, reversesEntryId])
   @@index([userId, postedDateIst(sort: Desc), createdAt(sort: Desc)])
+  @@index([userId, createdAt, id])
   @@index([userId, kind])
   @@index([userId, linkedRefundForId])
+  @@index([userId, referenceNumber])
+  @@index([userId, occurredAt])
 }
 
 model JournalLine {
@@ -338,10 +375,13 @@ model BankAccount {
   emiPlans               EmiPlan[]
   emiInstallmentPayments EmiInstallmentPayment[]
   subscriptions          Subscription[]
+  importCandidates       ImportCandidate[]       @relation("CandidateBankAccount")
+  transferInCandidates   ImportCandidate[]       @relation("CandidateToBankAccount")
 
   @@unique([userId, id])
   @@unique([userId, ledgerAccountId])
   @@index([userId, isArchived])
+  @@index([userId, updatedAt, id])
 }
 
 // ==========================================
@@ -366,6 +406,7 @@ model SavingsGoal {
 
   @@unique([userId, id])
   @@index([userId, isArchived])
+  @@index([userId, updatedAt, id])
 }
 
 model SavingsGoalAllocation {
@@ -406,13 +447,15 @@ model Category {
 
   user          User           @relation(fields: [userId], references: [id], onDelete: Restrict)
   ledgerAccount LedgerAccount  @relation(fields: [userId, ledgerAccountId], references: [userId, id], onDelete: Restrict)
-  budgets       Budget[]
-  subscriptions Subscription[]
+  budgets          Budget[]
+  subscriptions    Subscription[]
+  importCandidates ImportCandidate[]
 
   @@unique([userId, id])
   @@unique([userId, ledgerAccountId])
   @@unique([userId, name, kind])
   @@index([userId, kind, isArchived])
+  @@index([userId, updatedAt, id])
 }
 
 // ==========================================
@@ -487,10 +530,12 @@ model CreditCard {
   emiPlans               EmiPlan[]
   emiInstallmentPayments EmiInstallmentPayment[]
   subscriptions          Subscription[]
+  importCandidates       ImportCandidate[]
 
   @@unique([userId, id])
   @@unique([userId, ledgerAccountId])
   @@index([userId, isArchived])
+  @@index([userId, updatedAt, id])
 }
 
 model CreditCardStatement {
@@ -524,6 +569,7 @@ model CreditCardStatement {
   @@unique([creditCardId, cycleEndDate])
   @@index([userId, creditCardId, cycleEndDate(sort: Desc)])
   @@index([userId, status, dueDate])
+  @@index([userId, updatedAt, id])
 }
 
 model CreditCardStatementLine {
@@ -607,6 +653,7 @@ model Budget {
   @@unique([userId, id])
   @@index([userId, monthKey, isArchived])
   @@index([userId, categoryId, monthKey])
+  @@index([userId, updatedAt, id])
 }
 
 model EmiPlan {
@@ -660,6 +707,7 @@ model EmiPlan {
   @@index([userId, status])
   @@index([userId, creditCardId, status])
   @@index([userId, convertedFromEntryId])
+  @@index([userId, updatedAt, id])
 }
 
 model EmiInstallment {
@@ -751,6 +799,7 @@ model Subscription {
 
   @@unique([userId, id])
   @@index([userId, status, nextDueDate])
+  @@index([userId, updatedAt, id])
 }
 
 model SubscriptionPayment {
@@ -796,6 +845,7 @@ model Reminder {
   @@unique([userId, dedupKey])
   @@index([userId, status, remindAt])
   @@index([userId, status, updatedAt, id])
+  @@index([userId, updatedAt, id])
   @@index([userId, cancellationSeq])
 }
 
@@ -833,4 +883,94 @@ model NetWorthSnapshot {
 
   @@unique([userId, id])
   @@unique([userId, snapshotDate])
+}
+
+// ==========================================
+// 9. SYNC METADATA (PHASE 4.1)
+// ==========================================
+
+model SyncMetadata {
+  id           Int      @id @default(1)
+  generationId String   @db.Uuid
+  updatedAt    DateTime @default(now()) @updatedAt @db.Timestamptz(3)
+}
+
+// ==========================================
+// 10. SMS & CSV IMPORTS (PHASE 5.2)
+// ==========================================
+
+model ImportBatch {
+  id               String            @id @default(uuid()) @db.Uuid
+  userId           String            @db.Uuid
+  sourceType       ImportSourceType
+  status           ImportBatchStatus @default(COMPLETED)
+  fileName         String?           @db.VarChar(255)
+  bankPreset       String?           @db.VarChar(64)
+  totalRows        Int
+  stagedCount      Int               @default(0)
+  duplicateCount   Int               @default(0)
+  failedCount      Int               @default(0)
+  errorSummaryJson Json?
+  idempotencyKey   String?           @db.VarChar(128)
+  createdAt        DateTime          @default(now()) @db.Timestamptz(3)
+  updatedAt        DateTime          @updatedAt @db.Timestamptz(3)
+
+  user       User              @relation(fields: [userId], references: [id], onDelete: Restrict)
+  candidates ImportCandidate[]
+
+  @@unique([userId, id])
+  @@unique([userId, idempotencyKey])
+  @@index([userId, createdAt(sort: Desc)])
+}
+
+model ImportCandidate {
+  id                     String                @id @default(uuid()) @db.Uuid
+  userId                 String                @db.Uuid
+  batchId                String                @db.Uuid
+  sourceType             ImportSourceType
+  status                 ImportCandidateStatus @default(PENDING)
+  detectedKind           TransactionKind
+  amountPaise            BigInt
+  accountLast4           String?               @db.VarChar(4)
+  matchedBankAccountId   String?               @db.Uuid
+  toBankAccountId        String?               @db.Uuid
+  matchedCreditCardId    String?               @db.Uuid
+  suggestedCategoryId    String?               @db.Uuid
+  originalTransactionId  String?               @db.Uuid
+  senderId               String?               @db.VarChar(32)
+  merchant               String?               @db.VarChar(120)
+  referenceNumber        String?               @db.VarChar(64)
+  occurredAt             DateTime              @db.Timestamptz(3)
+  confidenceScore        Int
+  dedupHash              String                @db.VarChar(64)
+  suspectedDuplicateOfId String?               @db.Uuid
+  postedEntryId          String?               @unique @db.Uuid
+  editedKind             TransactionKind?
+  editedAmountPaise      BigInt?
+  editedOccurredAt       DateTime?             @db.Timestamptz(3)
+  editedDescription      String?               @db.VarChar(255)
+  editedMerchant         String?               @db.VarChar(120)
+  editedNotes            String?               @db.Text
+  userCorrected          Boolean               @default(false)
+  editedAt               DateTime?             @db.Timestamptz(3)
+  rawError               String?               @db.VarChar(255)
+  createdAt              DateTime              @default(now()) @db.Timestamptz(3)
+  updatedAt              DateTime              @updatedAt @db.Timestamptz(3)
+
+  user                User          @relation(fields: [userId], references: [id], onDelete: Restrict)
+  batch               ImportBatch   @relation(fields: [userId, batchId], references: [userId, id], onDelete: Restrict)
+  matchedBankAccount  BankAccount?  @relation("CandidateBankAccount", fields: [userId, matchedBankAccountId], references: [userId, id], onDelete: Restrict)
+  toBankAccount       BankAccount?  @relation("CandidateToBankAccount", fields: [userId, toBankAccountId], references: [userId, id], onDelete: Restrict)
+  matchedCreditCard   CreditCard?   @relation(fields: [userId, matchedCreditCardId], references: [userId, id], onDelete: Restrict)
+  suggestedCategory   Category?     @relation(fields: [userId, suggestedCategoryId], references: [userId, id], onDelete: Restrict)
+  originalTransaction JournalEntry? @relation("CandidateOriginalEntry", fields: [userId, originalTransactionId], references: [userId, id], onDelete: Restrict)
+  suspectedDuplicate  JournalEntry? @relation("CandidateSuspectedDup", fields: [userId, suspectedDuplicateOfId], references: [userId, id], onDelete: Restrict)
+  postedEntry         JournalEntry? @relation("CandidatePostedEntry", fields: [userId, postedEntryId], references: [userId, id], onDelete: Restrict)
+
+  @@unique([userId, id])
+  @@unique([userId, dedupHash])
+  @@unique([userId, postedEntryId])
+  @@index([userId, status, occurredAt(sort: Desc)])
+  @@index([userId, referenceNumber])
+  @@index([userId, batchId])
 }

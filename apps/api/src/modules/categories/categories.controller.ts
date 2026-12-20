@@ -1,4 +1,5 @@
 import type { Request, Response } from "express";
+import { readIdempotencyKey } from "../../common/utils/idempotency.js";
 import { sendSuccess } from "../../common/utils/response.js";
 import { getAuthPrincipal } from "../../middleware/auth.js";
 import type {
@@ -28,8 +29,12 @@ export class CategoriesController {
   create = async (req: Request, res: Response): Promise<void> => {
     const { userId } = getAuthPrincipal(req);
     const body = req.body as CreateCategoryInput;
-    const result = await this.categoriesService.createCategory(userId, body);
-    sendSuccess(res, result, 201);
+    const result = await this.categoriesService.createCategory(
+      userId,
+      body,
+      readIdempotencyKey(req),
+    );
+    sendSuccess(res, result.category, result.replayed ? 200 : 201, { replayed: result.replayed });
   };
 
   update = async (req: Request, res: Response): Promise<void> => {

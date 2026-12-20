@@ -1,0 +1,14 @@
+<svg width="1024" height="1024" viewBox="0 0 1024 1024" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <rect width="1024" height="1024" rx="224" fill="#0B132B"/>
+  <rect x="44" y="44" width="936" height="936" rx="192" stroke="#C9A24D" stroke-opacity="0.35" stroke-width="6"/>
+  <!-- Ledger spine binding motif -->
+  <rect x="220" y="200" width="44" height="624" rx="22" fill="#DFBF6D"/>
+  <!-- Subtle horizontal ledger lines -->
+  <line x1="296" y1="744" x2="788" y2="744" stroke="#DFBF6D" stroke-opacity="0.35" stroke-width="18" stroke-linecap="round"/>
+  <line x1="296" y1="800" x2="670" y2="800" stroke="#DFBF6D" stroke-opacity="0.22" stroke-width="18" stroke-linecap="round"/>
+  <!-- Monogram R with twin Rupee crossbar bars -->
+  <path d="M332 232H588C698 232 768 296 768 394C768 474 716 530 632 548L772 708H656L524 552H412V708H332V232ZM412 308V480H574C642 480 684 446 684 394C684 342 642 308 574 308H412Z" fill="#F7F4EE"/>
+  <!-- Champagne Gold Rupee Crossbar Accent -->
+  <line x1="304" y1="358" x2="646" y2="358" stroke="#DFBF6D" stroke-width="26" stroke-linecap="round"/>
+  <line x1="304" y1="422" x2="622" y2="422" stroke="#DFBF6D" stroke-width="26" stroke-linecap="round"/>
+</svg>

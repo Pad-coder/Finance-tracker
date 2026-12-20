@@ -72,6 +72,17 @@ export function createErrorHandler(logger: pino.Logger) {
       return;
     }
 
+    // Handle payload too large from express.json() / body-parser
+    if (
+      typeof err === "object" &&
+      err !== null &&
+      ((err as { type?: unknown }).type === "entity.too.large" ||
+        (err as { status?: unknown }).status === 413)
+    ) {
+      sendError(res, 413, "PAYLOAD_TOO_LARGE", "Request payload exceeds the maximum allowed size.");
+      return;
+    }
+
     // Handle invalid JSON payload from express.json()
     if (err instanceof SyntaxError && "body" in err) {
       sendError(res, 400, "INVALID_JSON", "Malformed JSON request body.");

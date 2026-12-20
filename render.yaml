@@ -3,6 +3,7 @@ services:
     name: rupee-ledger-api
     runtime: docker
     dockerfilePath: ./Dockerfile
+    dockerContext: .
     plan: free
     healthCheckPath: /health
     envVars:

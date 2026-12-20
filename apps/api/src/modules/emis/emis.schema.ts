@@ -238,7 +238,40 @@ export const forecloseEmiSchema = z.object({
   referenceNumber: z.string().trim().max(64).optional(),
 });
 
+export const recordInstallmentPaymentSchema = z.object({
+  amountPaise: positivePaiseSchema,
+  bankAccountId: z.string().uuid().optional(),
+  occurredAt: z.string().datetime({ offset: true }).optional(),
+  notes: z.string().trim().max(1000).optional(),
+  referenceNumber: z.string().trim().max(64).optional(),
+});
+
+export const emiPaymentParamsSchema = z.object({
+  id: z.string().uuid(),
+  paymentId: z.string().uuid(),
+});
+
+export const listEmiPaymentsQuerySchema = z.object({
+  installmentNo: z.coerce.number().int().min(1).max(MAX_EMI_TENURE_MONTHS).optional(),
+  includeReversed: z.preprocess(
+    (val) => (val === "false" ? false : val === "true" ? true : val),
+    z.boolean().default(true),
+  ),
+  page: z.coerce.number().int().min(1).default(1),
+  limit: z.coerce.number().int().min(1).max(100).default(20),
+});
+
+export const listInstallmentPaymentsQuerySchema = z.object({
+  includeReversed: z.preprocess(
+    (val) => (val === "false" ? false : val === "true" ? true : val),
+    z.boolean().default(true),
+  ),
+});
+
 export type CreateEmiInput = z.infer<typeof createEmiSchema>;
 export type ListEmisQuery = z.infer<typeof listEmisQuerySchema>;
 export type PostEmiInstallmentInput = z.infer<typeof postEmiInstallmentSchema>;
 export type ForecloseEmiInput = z.infer<typeof forecloseEmiSchema>;
+export type RecordInstallmentPaymentInput = z.infer<typeof recordInstallmentPaymentSchema>;
+export type ListEmiPaymentsQuery = z.infer<typeof listEmiPaymentsQuerySchema>;
+export type ListInstallmentPaymentsQuery = z.infer<typeof listInstallmentPaymentsQuerySchema>;

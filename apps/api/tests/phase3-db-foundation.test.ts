@@ -495,9 +495,9 @@ describe("Phase 3 Step 1: Database Foundation, Constraints, Indexes, Composite F
 
     const inst1Id = randomUUID();
     await ctx.db.pool.query(
-      `INSERT INTO "EmiInstallment" (id, "userId", "emiPlanId", "installmentNo", "dueDate", "principalPaise", "interestPaise", "gstPaise", "totalPaise", status)
-       VALUES ($1, $2, $3, 1, '2026-12-15', 200000, 15000, 2700, 217700, 'POSTED')`,
-      [inst1Id, userA.user.id, emiPlanAId],
+      `INSERT INTO "EmiInstallment" (id, "userId", "emiPlanId", "installmentNo", "dueDate", "principalPaise", "interestPaise", "gstPaise", "totalPaise", "paidPrincipalPaise", "paidInterestPaise", "paidGstPaise", "paidTotalPaise", "journalEntryId", status)
+       VALUES ($1, $2, $3, 1, '2026-12-15', 200000, 15000, 2700, 217700, 200000, 15000, 2700, 217700, $4, 'POSTED')`,
+      [inst1Id, userA.user.id, emiPlanAId, entryAId],
     );
     // Duplicate installmentNo on same plan rejected
     await expectPgErrorCode(

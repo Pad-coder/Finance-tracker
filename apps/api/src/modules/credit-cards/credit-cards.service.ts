@@ -16,6 +16,7 @@ import {
   NotFoundError,
   ValidationError,
 } from "../../common/errors/app-error.js";
+import type { JournalEntryWithLines } from "../ledger/ledger.repository.js";
 import { LedgerService, serializeJournalEntry } from "../ledger/ledger.service.js";
 import type { SerializedJournalEntry } from "../ledger/ledger.types.js";
 import { CreditCardsRepository } from "./credit-cards.repository.js";
@@ -478,6 +479,96 @@ export class CreditCardsService {
     );
   }
 
+  async recordPurchaseInTx(
+    tx: Prisma.TransactionClient,
+    params: {
+      userId: string;
+      creditCardId: string;
+      categoryId: string;
+      amountPaise: bigint;
+      occurredAt: Date;
+      description: string;
+      merchant?: string | null;
+      notes?: string | null;
+      referenceNumber?: string | null;
+      idempotencyKey?: string | null;
+    },
+  ): Promise<JournalEntryWithLines> {
+    const card = await this.repo.lockCreditCardForUpdate(tx, params.userId, params.creditCardId);
+    if (!card) {
+      throw new NotFoundError("Credit card not found.");
+    }
+    if (card.isArchived) {
+      throw new ConflictError(
+        "ACCOUNT_ARCHIVED",
+        "Archived credit card cannot accept new purchases.",
+      );
+    }
+
+    const category = await tx.category.findFirst({
+      where: { id: params.categoryId, userId: params.userId },
+      select: { id: true, ledgerAccountId: true, kind: true, isArchived: true },
+    });
+    if (!category) {
+      throw new NotFoundError("Category not found.");
+    }
+    if (category.kind !== "EXPENSE") {
+      throw new ValidationError("Credit card purchases must use an EXPENSE category.");
+    }
+    if (category.isArchived) {
+      throw new ConflictError(
+        "CATEGORY_ARCHIVED",
+        "Archived category cannot be used for new transactions.",
+      );
+    }
+
+    // Lock active card EMI plans before ledger account (respecting CreditCard -> EmiPlan -> LedgerAccount lock order)
+    const activeEmiPrincipal = await this.repo.getActiveEmiPrincipalForCardInTx(
+      tx,
+      params.userId,
+      card.id,
+    );
+
+    // Lock card ledger account to verify available credit limit safely under concurrency
+    const cardLedgerRows = await tx.$queryRaw<Array<{ cachedBalancePaise: bigint }>>`
+      SELECT "cachedBalancePaise"
+      FROM "LedgerAccount"
+      WHERE id = ${card.ledgerAccountId}::uuid
+        AND "userId" = ${params.userId}::uuid
+      FOR UPDATE
+    `;
+    const currentOutstanding = cardLedgerRows[0]?.cachedBalancePaise ?? 0n;
+    const rawAvailable = card.creditLimitPaise - currentOutstanding - activeEmiPrincipal;
+    const availableCredit = rawAvailable > 0n ? rawAvailable : 0n;
+
+    if (currentOutstanding + activeEmiPrincipal + params.amountPaise > card.creditLimitPaise) {
+      throw new CreditLimitExceededError(availableCredit, params.amountPaise);
+    }
+
+    return this.ledgerService.postEntryInTx(tx, {
+      userId: params.userId,
+      kind: "EXPENSE",
+      occurredAt: params.occurredAt,
+      description: params.description,
+      merchant: params.merchant ?? null,
+      notes: params.notes ?? null,
+      referenceNumber: params.referenceNumber ?? null,
+      idempotencyKey: params.idempotencyKey ?? null,
+      lines: [
+        {
+          ledgerAccountId: category.ledgerAccountId,
+          direction: "DEBIT",
+          amountPaise: params.amountPaise,
+        },
+        {
+          ledgerAccountId: card.ledgerAccountId,
+          direction: "CREDIT",
+          amountPaise: params.amountPaise,
+        },
+      ],
+    });
+  }
+
   async recordPurchase(
     userId: string,
     cardId: string,
@@ -492,79 +583,17 @@ export class CreditCardsService {
       requestBody: input,
       execute: async (tx) => {
         const amountPaise = parsePositivePaiseString(input.amountPaise);
-
-        const card = await this.repo.lockCreditCardForUpdate(tx, userId, cardId);
-        if (!card) {
-          throw new NotFoundError("Credit card not found.");
-        }
-        if (card.isArchived) {
-          throw new ConflictError(
-            "ACCOUNT_ARCHIVED",
-            "Archived credit card cannot accept new purchases.",
-          );
-        }
-
-        const category = await tx.category.findFirst({
-          where: { id: input.categoryId, userId },
-          select: { id: true, ledgerAccountId: true, kind: true, isArchived: true },
-        });
-        if (!category) {
-          throw new NotFoundError("Category not found.");
-        }
-        if (category.kind !== "EXPENSE") {
-          throw new ValidationError("Credit card purchases must use an EXPENSE category.");
-        }
-        if (category.isArchived) {
-          throw new ConflictError(
-            "CATEGORY_ARCHIVED",
-            "Archived category cannot be used for new transactions.",
-          );
-        }
-
-        // Lock active card EMI plans before ledger account (respecting CreditCard -> EmiPlan -> LedgerAccount lock order)
-        const activeEmiPrincipal = await this.repo.getActiveEmiPrincipalForCardInTx(
-          tx,
+        const entry = await this.recordPurchaseInTx(tx, {
           userId,
-          card.id,
-        );
-
-        // Lock card ledger account to verify available credit limit safely under concurrency
-        const cardLedgerRows = await tx.$queryRaw<Array<{ cachedBalancePaise: bigint }>>`
-          SELECT "cachedBalancePaise"
-          FROM "LedgerAccount"
-          WHERE id = ${card.ledgerAccountId}::uuid
-            AND "userId" = ${userId}::uuid
-          FOR UPDATE
-        `;
-        const currentOutstanding = cardLedgerRows[0]?.cachedBalancePaise ?? 0n;
-        const rawAvailable = card.creditLimitPaise - currentOutstanding - activeEmiPrincipal;
-        const availableCredit = rawAvailable > 0n ? rawAvailable : 0n;
-
-        if (currentOutstanding + activeEmiPrincipal + amountPaise > card.creditLimitPaise) {
-          throw new CreditLimitExceededError(availableCredit, amountPaise);
-        }
-
-        const entry = await this.ledgerService.postEntryInTx(tx, {
-          userId,
-          kind: "EXPENSE",
+          creditCardId: cardId,
+          categoryId: input.categoryId,
+          amountPaise,
           occurredAt: input.occurredAt ? new Date(input.occurredAt) : new Date(),
           description: input.description,
           merchant: input.merchant ?? null,
           notes: input.notes ?? null,
           referenceNumber: input.referenceNumber ?? null,
           idempotencyKey: idempotencyKey ?? null,
-          lines: [
-            {
-              ledgerAccountId: category.ledgerAccountId,
-              direction: "DEBIT",
-              amountPaise,
-            },
-            {
-              ledgerAccountId: card.ledgerAccountId,
-              direction: "CREDIT",
-              amountPaise,
-            },
-          ],
         });
 
         return {

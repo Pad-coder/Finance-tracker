@@ -27,13 +27,16 @@
   - Incremental PostgreSQL migration (`20261213123536_phase2_credit_cards_and_statements`) with composite tenant FKs, `CHECK` constraints, `CreditCard` history-delete protection, and `CreditCardStatement` snapshot immutability triggers.
 - **Exit Gate**: Verified against real PostgreSQL 16.16 (`pnpm test` — 37/37 tests passed across `packages/shared` and `apps/api`; `lint`, `typecheck`, `build`, `format:check` passed; audited in [PHASE_2_VERIFICATION_REPORT.md](file:///d:/My%20Projects/Finance%20tracker/docs/PHASE_2_VERIFICATION_REPORT.md)).
 
-## Phase 3: Budgets, EMIs, Subscriptions, Reminders & Analytics — `DESIGN APPROVED — READY FOR PHASE 3 IMPLEMENTATION`
-- **Architecture Spec**: [PHASE_3_ARCHITECTURE.md](file:///d:/My%20Projects/Finance%20tracker/docs/PHASE_3_ARCHITECTURE.md) *(Not Yet Implemented)*
-- **Deliverables**:
-  - `budgets` module: monthly overall & category budgets, refund-netted consumption (negative consumption safe), alert thresholds, optional rollover.
-  - `emis` module: pure `BigInt` (`10^24` fixed-point) reducing-balance amortization with complete schedule simulation validation (`INVALID_EMI_SCHEDULE` anti-balloon/zero-principal guards + 6-category precision test suite), strict creation-mode validation (`NEW_PURCHASE` / `CONVERT_CARD_PURCHASE` with automatic `StatementCreditAllocation` on billed purchases / `NEW_LOAN_DISBURSEMENT` / `OPENING_EXISTING`), CC blocked-limit integration, sequential installment posting, LIFO-only installment reversal, and full foreclosure + foreclosure reversal.
-  - `subscriptions` & `reminders` modules: recurring schedules with `Subscription ... FOR UPDATE` locking, retroactive + scheduled `billingDate` support (`nextDueDate` advances only when `billingDate >= nextDueDate`), `SubscriptionPayment` occurrence-level duplicate prevention (`uq_subscription_active_billing_date`), idempotent `dedupKey` reminder sync, stale reminder `CANCELLED` retirement, auto-completion on settlement, and transactional polymorphic tenant + lifecycle validation.
-  - `analytics` module: ledger-reconciled monthly cashflow, savings rate, credit utilization, multi-month trends, and live + IST-date upserted `NetWorthSnapshot` series.
+## Phase 3: Budgets, EMIs, Subscriptions, Reminders & Analytics — **COMPLETED (STEPS 1–7 IMPLEMENTED & VERIFIED)**
+- **Architecture Specs**: [PHASE_3_ARCHITECTURE.md](file:///d:/My%20Projects/Finance%20tracker/docs/PHASE_3_ARCHITECTURE.md), [PHASE_3_STEP_7_ARCHITECTURE.md](file:///d:/My%20Projects/Finance%20tracker/docs/PHASE_3_STEP_7_ARCHITECTURE.md)
+- **Step Progress**:
+  - **Step 1 (Database Foundation)**: **COMPLETED** (`20261213165108_phase3_database_foundation` — 7 models, 8 enums, composite tenant FKs, SQL `CHECK` constraints, triggers).
+  - **Step 2 (`shared/emis` Amortization Engine)**: **COMPLETED** (Pure `BigInt` `10^24` fixed-point reducing-balance math, exact `M_proof` & `M_rel` schedule validation, 8 unit/precision tests).
+  - **Step 3 (`budgets` Module)**: **COMPLETED** (Monthly overall & category budgets, refund-netted consumption, negative spend safety, rollover carryover chains, alerts).
+  - **Step 4 & 4.1 (`emis` Module + Partial Installment Payments)**: **COMPLETED** (All 4 creation modes, billed statement conversion allocations, GST->Interest->Principal waterfall partial payments, Policy F1 foreclosure & reversal, LIFO reversals).
+  - **Step 5 (`subscriptions` Module)**: **COMPLETED** (All 5 cadences with month-end clamping & leap dates, retroactive & scheduled payments, `uq_subscription_active_billing_date`, pause/resume/cancel).
+  - **Step 6 (`reminders` Module & Notification Reconciliation)**: **COMPLETED** (IST scheduling, `pg_advisory_xact_lock`, stale cleanup across cycles/EMIs/subscriptions, reversal hooks, Expo local payload & monotonic `cancellationSeq` + per-session `ReminderDeviceCursor` paginated ack).
+  - **Step 7 (`analytics` Module — Analytics & Net Worth)**: **COMPLETED** ([PHASE_3_STEP_7_VERIFICATION_REPORT.md](file:///d:/My%20Projects/Finance%20tracker/docs/PHASE_3_STEP_7_VERIFICATION_REPORT.md) — Dashboard, Income, Expense + Largest Transactions, Cash Flow, Category, Budget reuse, Live Net Worth, Historical Net Worth with exact completed month-ends, and session-level advisory-locked Snapshot Generation).
 - **Exit Gate**: Verified zero double-counting across EMIs, fees, transfers, savings goals, and CC payments in analytics and net worth tests, plus full PostgreSQL concurrency & isolation verification.
 
 ## Phase 4: Mobile App MVP & Offline-First Sync (Weeks 8–10)

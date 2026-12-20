@@ -8,9 +8,35 @@ export interface SerializedEmiInstallment {
   interestPaise: string;
   gstPaise: string;
   totalPaise: string;
+  paidPrincipalPaise: string;
+  paidInterestPaise: string;
+  paidGstPaise: string;
+  paidTotalPaise: string;
+  remainingPrincipalPaise: string;
+  remainingInterestPaise: string;
+  remainingGstPaise: string;
+  remainingPayablePaise: string;
   status: InstallmentStatus;
   journalEntryId: string | null;
   postedAt: string | null;
+}
+
+export interface SerializedEmiInstallmentPayment {
+  id: string;
+  emiPlanId: string;
+  emiInstallmentId: string;
+  installmentNo: number;
+  paymentSequence: number;
+  amountPaise: string;
+  gstAllocatedPaise: string;
+  interestAllocatedPaise: string;
+  principalAllocatedPaise: string;
+  bankAccountId: string | null;
+  creditCardId: string | null;
+  journalEntryId: string;
+  reversedByEntryId: string | null;
+  paidAt: string;
+  createdAt: string;
 }
 
 export interface SerializedEmiPlanSummary {
@@ -28,6 +54,8 @@ export interface SerializedEmiPlanSummary {
   principalPaise: string;
   remainingPrincipalPaise: string;
   foreclosedPrincipalPaise: string | null;
+  foreclosedInterestPaise: string | null;
+  foreclosedGstPaise: string | null;
   annualInterestBps: number;
   gstRateBps: number;
   processingFeePaise: string;

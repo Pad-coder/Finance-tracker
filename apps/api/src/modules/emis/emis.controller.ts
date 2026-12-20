@@ -4,8 +4,11 @@ import { getAuthPrincipal } from "../../middleware/auth.js";
 import type {
   CreateEmiInput,
   ForecloseEmiInput,
+  ListEmiPaymentsQuery,
   ListEmisQuery,
+  ListInstallmentPaymentsQuery,
   PostEmiInstallmentInput,
+  RecordInstallmentPaymentInput,
 } from "./emis.schema.js";
 import { EmiService } from "./emis.service.js";
 
@@ -50,6 +53,50 @@ export class EmiController {
       readIdempotencyKey(req),
     );
     sendSuccess(res, result, result.replayed ? 200 : 201, { replayed: result.replayed });
+  };
+
+  recordInstallmentPayment = async (req: Request, res: Response): Promise<void> => {
+    const { userId } = getAuthPrincipal(req);
+    const emiId = String(req.params.id);
+    const installmentNo = Number(req.params.installmentNo);
+    const body = req.body as RecordInstallmentPaymentInput;
+    const result = await this.service.recordInstallmentPayment(
+      userId,
+      emiId,
+      installmentNo,
+      body,
+      readIdempotencyKey(req),
+    );
+    sendSuccess(res, result, result.replayed ? 200 : 201, { replayed: result.replayed });
+  };
+
+  listPlanPayments = async (req: Request, res: Response): Promise<void> => {
+    const { userId } = getAuthPrincipal(req);
+    const query = res.locals.validatedQuery as ListEmiPaymentsQuery;
+    const result = await this.service.listPlanPayments(userId, String(req.params.id), query);
+    sendSuccess(res, result.items, 200, { pagination: result.pagination });
+  };
+
+  listInstallmentPayments = async (req: Request, res: Response): Promise<void> => {
+    const { userId } = getAuthPrincipal(req);
+    const query = res.locals.validatedQuery as ListInstallmentPaymentsQuery;
+    const result = await this.service.listInstallmentPayments(
+      userId,
+      String(req.params.id),
+      Number(req.params.installmentNo),
+      query,
+    );
+    sendSuccess(res, result, 200);
+  };
+
+  getPaymentById = async (req: Request, res: Response): Promise<void> => {
+    const { userId } = getAuthPrincipal(req);
+    const result = await this.service.getPaymentById(
+      userId,
+      String(req.params.id),
+      String(req.params.paymentId),
+    );
+    sendSuccess(res, result, 200);
   };
 
   foreclose = async (req: Request, res: Response): Promise<void> => {

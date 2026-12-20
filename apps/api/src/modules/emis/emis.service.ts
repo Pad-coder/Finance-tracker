@@ -21,15 +21,23 @@ import {
 } from "../credit-cards/credit-cards.service.js";
 import { LedgerService, serializeJournalEntry } from "../ledger/ledger.service.js";
 import type { SerializedJournalEntry } from "../ledger/ledger.types.js";
-import { EmiRepository, type EmiPlanWithDetails } from "./emis.repository.js";
+import {
+  EmiRepository,
+  type EmiInstallmentPaymentWithInst,
+  type EmiPlanWithDetails,
+} from "./emis.repository.js";
 import type {
   CreateEmiInput,
   ForecloseEmiInput,
+  ListEmiPaymentsQuery,
   ListEmisQuery,
+  ListInstallmentPaymentsQuery,
   PostEmiInstallmentInput,
+  RecordInstallmentPaymentInput,
 } from "./emis.schema.js";
 import type {
   SerializedEmiInstallment,
+  SerializedEmiInstallmentPayment,
   SerializedEmiPlanDetail,
   SerializedEmiPlanSummary,
 } from "./emis.types.js";
@@ -53,6 +61,11 @@ export class EmiService {
   }
 
   private serializeInstallment(inst: EmiInstallment): SerializedEmiInstallment {
+    const remainingPrincipalPaise = inst.principalPaise - inst.paidPrincipalPaise;
+    const remainingInterestPaise = inst.interestPaise - inst.paidInterestPaise;
+    const remainingGstPaise = inst.gstPaise - inst.paidGstPaise;
+    const remainingPayablePaise = inst.totalPaise - inst.paidTotalPaise;
+
     return {
       id: inst.id,
       installmentNo: inst.installmentNo,
@@ -61,9 +74,39 @@ export class EmiService {
       interestPaise: paiseToString(inst.interestPaise),
       gstPaise: paiseToString(inst.gstPaise),
       totalPaise: paiseToString(inst.totalPaise),
+      paidPrincipalPaise: paiseToString(inst.paidPrincipalPaise),
+      paidInterestPaise: paiseToString(inst.paidInterestPaise),
+      paidGstPaise: paiseToString(inst.paidGstPaise),
+      paidTotalPaise: paiseToString(inst.paidTotalPaise),
+      remainingPrincipalPaise: paiseToString(remainingPrincipalPaise),
+      remainingInterestPaise: paiseToString(remainingInterestPaise),
+      remainingGstPaise: paiseToString(remainingGstPaise),
+      remainingPayablePaise: paiseToString(remainingPayablePaise),
       status: inst.status,
       journalEntryId: inst.journalEntryId,
       postedAt: inst.postedAt ? inst.postedAt.toISOString() : null,
+    };
+  }
+
+  private serializePayment(
+    payment: EmiInstallmentPaymentWithInst,
+  ): SerializedEmiInstallmentPayment {
+    return {
+      id: payment.id,
+      emiPlanId: payment.emiPlanId,
+      emiInstallmentId: payment.emiInstallmentId,
+      installmentNo: payment.emiInstallment.installmentNo,
+      paymentSequence: payment.paymentSequence,
+      amountPaise: paiseToString(payment.amountPaise),
+      gstAllocatedPaise: paiseToString(payment.gstAllocatedPaise),
+      interestAllocatedPaise: paiseToString(payment.interestAllocatedPaise),
+      principalAllocatedPaise: paiseToString(payment.principalAllocatedPaise),
+      bankAccountId: payment.bankAccountId,
+      creditCardId: payment.creditCardId,
+      journalEntryId: payment.journalEntryId,
+      reversedByEntryId: payment.reversedByEntryId,
+      paidAt: payment.paidAt.toISOString(),
+      createdAt: payment.createdAt.toISOString(),
     };
   }
 
@@ -80,7 +123,7 @@ export class EmiService {
       totalPayable += inst.totalPaise;
       if (inst.status === "POSTED") {
         postedCount += 1;
-      } else if (inst.status === "SCHEDULED") {
+      } else if (inst.status === "SCHEDULED" || inst.status === "PARTIALLY_PAID") {
         remainingCount += 1;
       }
     }
@@ -105,6 +148,10 @@ export class EmiService {
         plan.foreclosedPrincipalPaise !== null
           ? paiseToString(plan.foreclosedPrincipalPaise)
           : null,
+      foreclosedInterestPaise:
+        plan.foreclosedInterestPaise !== null ? paiseToString(plan.foreclosedInterestPaise) : null,
+      foreclosedGstPaise:
+        plan.foreclosedGstPaise !== null ? paiseToString(plan.foreclosedGstPaise) : null,
       annualInterestBps: plan.annualInterestBps,
       gstRateBps: plan.gstRateBps,
       processingFeePaise: paiseToString(plan.processingFeePaise),
@@ -639,6 +686,360 @@ export class EmiService {
     }
   }
 
+  async listPlanPayments(userId: string, emiPlanId: string, query: ListEmiPaymentsQuery) {
+    const plan = await this.prisma.emiPlan.findFirst({
+      where: { id: emiPlanId, userId },
+      select: { id: true },
+    });
+    if (!plan) {
+      throw new NotFoundError("EMI plan not found.");
+    }
+
+    const result = await this.repo.listPaymentsByPlan(userId, emiPlanId, {
+      installmentNo: query.installmentNo,
+      includeReversed: query.includeReversed,
+      page: query.page,
+      limit: query.limit,
+    });
+
+    return {
+      items: result.items.map((p) => this.serializePayment(p)),
+      pagination: {
+        page: query.page,
+        limit: query.limit,
+        total: result.total,
+      },
+    };
+  }
+
+  async listInstallmentPayments(
+    userId: string,
+    emiPlanId: string,
+    installmentNo: number,
+    query: ListInstallmentPaymentsQuery,
+  ) {
+    const plan = await this.prisma.emiPlan.findFirst({
+      where: { id: emiPlanId, userId },
+      select: { id: true },
+    });
+    if (!plan) {
+      throw new NotFoundError("EMI plan not found.");
+    }
+
+    const installment = await this.prisma.emiInstallment.findFirst({
+      where: { userId, emiPlanId, installmentNo },
+    });
+    if (!installment) {
+      throw new NotFoundError(`Installment #${installmentNo} not found on this EMI plan.`);
+    }
+
+    const payments = await this.repo.listPaymentsByInstallment(
+      userId,
+      emiPlanId,
+      installment.id,
+      query.includeReversed,
+    );
+
+    return {
+      installment: this.serializeInstallment(installment),
+      payments: payments.map((p) => this.serializePayment(p)),
+    };
+  }
+
+  async getPaymentById(
+    userId: string,
+    emiPlanId: string,
+    paymentId: string,
+  ): Promise<SerializedEmiInstallmentPayment> {
+    const payment = await this.repo.findPaymentById(userId, emiPlanId, paymentId);
+    if (!payment) {
+      throw new NotFoundError("EMI installment payment not found.");
+    }
+    return this.serializePayment(payment);
+  }
+
+  private async executeInstallmentPaymentInTx(
+    tx: Prisma.TransactionClient,
+    params: {
+      userId: string;
+      emiPlanId: string;
+      installmentNo: number;
+      requestedAmountPaise: bigint | null;
+      bankAccountId?: string;
+      occurredAt: Date;
+      notes?: string;
+      referenceNumber?: string;
+      idempotencyKey?: string;
+    },
+  ): Promise<{
+    emiPlan: SerializedEmiPlanDetail;
+    installment: SerializedEmiInstallment;
+    payment: SerializedEmiInstallmentPayment;
+    entry: SerializedJournalEntry;
+  }> {
+    // Non-locking discovery so canonical lock order holds:
+    // CreditCard -> BankAccount -> EmiPlan -> EmiInstallment -> EmiInstallmentPayment -> LedgerAccount
+    const meta = await tx.emiPlan.findFirst({
+      where: { id: params.emiPlanId, userId: params.userId },
+      select: { id: true, sourceType: true, creditCardId: true, bankAccountId: true },
+    });
+    if (!meta) {
+      throw new NotFoundError("EMI plan not found.");
+    }
+
+    let settlementLedgerAccountId: string;
+    let paymentCreditCardId: string | null = null;
+    let paymentBankAccountId: string | null = null;
+
+    if (meta.sourceType === "CREDIT_CARD") {
+      if (params.bankAccountId) {
+        throw new ValidationError(
+          "bankAccountId override is not valid when paying a CREDIT_CARD EMI installment.",
+        );
+      }
+      if (!meta.creditCardId) {
+        throw new LedgerInvariantError(
+          "EMI_MISSING_CARD",
+          "Credit card EMI missing card reference.",
+        );
+      }
+      const card = await this.repo.lockCreditCardForUpdate(tx, params.userId, meta.creditCardId);
+      if (!card) {
+        throw new NotFoundError("Credit card not found.");
+      }
+      if (card.isArchived) {
+        throw new ConflictError(
+          "ACCOUNT_ARCHIVED",
+          "Archived credit card cannot accept EMI installment postings.",
+        );
+      }
+      settlementLedgerAccountId = card.ledgerAccountId;
+      paymentCreditCardId = card.id;
+    } else {
+      if (!meta.bankAccountId) {
+        throw new LedgerInvariantError("EMI_MISSING_BANK", "Bank loan EMI missing bank reference.");
+      }
+      if (params.bankAccountId && params.bankAccountId !== meta.bankAccountId) {
+        throw new AppError(
+          400,
+          "INVALID_EMI_INSTRUMENT",
+          "Payment bankAccountId must match the EMI plan's linked bank account.",
+        );
+      }
+      const bank = await this.repo.lockBankAccountForUpdate(tx, params.userId, meta.bankAccountId);
+      if (!bank) {
+        throw new NotFoundError("Bank account not found.");
+      }
+      if (bank.isArchived) {
+        throw new ConflictError(
+          "ACCOUNT_ARCHIVED",
+          "Archived bank account cannot pay EMI installments.",
+        );
+      }
+      settlementLedgerAccountId = bank.ledgerAccountId;
+      paymentBankAccountId = bank.id;
+    }
+
+    const plan = await this.repo.lockEmiPlanForUpdate(tx, params.userId, params.emiPlanId);
+    if (!plan) {
+      throw new NotFoundError("EMI plan not found.");
+    }
+    const installments = await this.repo.lockEmiInstallmentsForUpdate(tx, params.userId, plan.id);
+    const allPayments = await this.repo.lockEmiInstallmentPaymentsForUpdate(
+      tx,
+      params.userId,
+      plan.id,
+    );
+
+    if (plan.status !== "ACTIVE") {
+      throw new ConflictError(
+        "EMI_NOT_ACTIVE",
+        `Cannot pay installments for an EMI plan with status ${plan.status}.`,
+      );
+    }
+
+    const target = installments.find((i) => i.installmentNo === params.installmentNo);
+    if (!target) {
+      throw new NotFoundError(`Installment #${params.installmentNo} not found on this EMI plan.`);
+    }
+    if (target.status === "POSTED") {
+      throw new ConflictError(
+        "INSTALLMENT_ALREADY_POSTED",
+        `Installment #${params.installmentNo} has already been posted.`,
+      );
+    }
+    if (target.status !== "SCHEDULED" && target.status !== "PARTIALLY_PAID") {
+      throw new ConflictError(
+        "INSTALLMENT_NOT_SCHEDULED",
+        `Installment #${params.installmentNo} has status ${target.status} and cannot receive payments.`,
+      );
+    }
+
+    const firstOpen = installments.find(
+      (i) => i.status === "SCHEDULED" || i.status === "PARTIALLY_PAID",
+    );
+    if (!firstOpen || firstOpen.installmentNo !== target.installmentNo) {
+      throw new ConflictError(
+        "EMI_INSTALLMENT_OUT_OF_ORDER",
+        `Installments must be settled sequentially. Next expected installment is #${firstOpen?.installmentNo ?? "?"}.`,
+      );
+    }
+
+    const remGst = target.gstPaise - target.paidGstPaise;
+    const remInterest = target.interestPaise - target.paidInterestPaise;
+    const remPrincipal = target.principalPaise - target.paidPrincipalPaise;
+    const remTotal = remGst + remInterest + remPrincipal;
+
+    const amountPaise = params.requestedAmountPaise ?? remTotal;
+    if (amountPaise <= 0n) {
+      throw new ConflictError(
+        "INSTALLMENT_ALREADY_POSTED",
+        `Installment #${params.installmentNo} has no remaining payable amount.`,
+      );
+    }
+    if (amountPaise > remTotal) {
+      throw new AppError(
+        409,
+        "EMI_INSTALLMENT_OVERPAYMENT",
+        `Payment of ${paiseToString(amountPaise)} paise exceeds remaining payable amount of ${paiseToString(remTotal)} paise.`,
+        { remainingPayablePaise: paiseToString(remTotal) },
+      );
+    }
+
+    // Waterfall allocation order: 1. GST -> 2. Interest -> 3. Principal
+    const gstAllocatedPaise = amountPaise < remGst ? amountPaise : remGst;
+    const afterGst = amountPaise - gstAllocatedPaise;
+    const interestAllocatedPaise = afterGst < remInterest ? afterGst : remInterest;
+    const principalAllocatedPaise = afterGst - interestAllocatedPaise;
+
+    const interestPlusGst = interestAllocatedPaise + gstAllocatedPaise;
+    let emiInterestLedgerId: string | null = null;
+    if (interestPlusGst > 0n) {
+      emiInterestLedgerId = await this.repo.resolveSystemExpenseLedgerId(tx, params.userId, [
+        "EMI Interest",
+        "Bank Charges",
+        "Other Expenses",
+      ]);
+      if (!emiInterestLedgerId) {
+        throw new LedgerInvariantError(
+          "MISSING_EXPENSE_CATEGORY",
+          "No expense category available to book EMI interest and GST.",
+        );
+      }
+    }
+
+    const lines: Array<{
+      ledgerAccountId: string;
+      direction: "DEBIT" | "CREDIT";
+      amountPaise: bigint;
+    }> = [];
+
+    if (principalAllocatedPaise > 0n) {
+      lines.push({
+        ledgerAccountId: plan.principalLedgerAcctId,
+        direction: "DEBIT",
+        amountPaise: principalAllocatedPaise,
+      });
+    }
+
+    if (emiInterestLedgerId && interestPlusGst > 0n) {
+      lines.push({
+        ledgerAccountId: emiInterestLedgerId,
+        direction: "DEBIT",
+        amountPaise: interestPlusGst,
+      });
+    }
+
+    lines.push({
+      ledgerAccountId: settlementLedgerAccountId,
+      direction: "CREDIT",
+      amountPaise,
+    });
+
+    const targetPayments = allPayments.filter((p) => p.emiInstallmentId === target.id);
+    const nextSequence = targetPayments.reduce((max, p) => Math.max(max, p.paymentSequence), 0) + 1;
+    const isFullInstallment = amountPaise === remTotal && target.paidTotalPaise === 0n;
+    const description = isFullInstallment
+      ? `${plan.title} - Installment #${target.installmentNo}/${plan.tenureMonths}`
+      : `${plan.title} - Installment #${target.installmentNo}/${plan.tenureMonths} (Payment #${nextSequence})`;
+
+    const entry = await this.ledgerService.postEntryInTx(tx, {
+      userId: params.userId,
+      kind: "EMI_INSTALLMENT",
+      occurredAt: params.occurredAt,
+      description,
+      merchant: plan.merchant ?? null,
+      notes: params.notes ?? null,
+      referenceNumber: params.referenceNumber ?? null,
+      idempotencyKey: params.idempotencyKey ?? null,
+      lines,
+    });
+
+    const createdPayment = await this.repo.createInstallmentPayment(tx, {
+      userId: params.userId,
+      emiPlanId: plan.id,
+      emiInstallmentId: target.id,
+      paymentSequence: nextSequence,
+      amountPaise,
+      gstAllocatedPaise,
+      interestAllocatedPaise,
+      principalAllocatedPaise,
+      bankAccountId: paymentBankAccountId,
+      creditCardId: paymentCreditCardId,
+      journalEntryId: entry.id,
+      paidAt: params.occurredAt,
+    });
+
+    const nextPaidPrincipal = target.paidPrincipalPaise + principalAllocatedPaise;
+    const nextPaidInterest = target.paidInterestPaise + interestAllocatedPaise;
+    const nextPaidGst = target.paidGstPaise + gstAllocatedPaise;
+    const nextPaidTotal = target.paidTotalPaise + amountPaise;
+    const isFullySettled = nextPaidTotal === target.totalPaise;
+
+    const updatedInstallment = await tx.emiInstallment.update({
+      where: { id: target.id },
+      data: {
+        paidPrincipalPaise: nextPaidPrincipal,
+        paidInterestPaise: nextPaidInterest,
+        paidGstPaise: nextPaidGst,
+        paidTotalPaise: nextPaidTotal,
+        status: isFullySettled ? "POSTED" : "PARTIALLY_PAID",
+        journalEntryId: isFullySettled ? entry.id : null,
+        postedAt: isFullySettled ? params.occurredAt : null,
+      },
+    });
+
+    const nextRemainingPrincipal = plan.remainingPrincipalPaise - principalAllocatedPaise;
+    const hasMoreOpen =
+      !isFullySettled ||
+      installments.some(
+        (i) =>
+          i.installmentNo !== target.installmentNo &&
+          (i.status === "SCHEDULED" || i.status === "PARTIALLY_PAID"),
+      );
+    const nextStatus = nextRemainingPrincipal === 0n && !hasMoreOpen ? "COMPLETED" : "ACTIVE";
+
+    await tx.emiPlan.update({
+      where: { id: plan.id },
+      data: {
+        remainingPrincipalPaise: nextRemainingPrincipal,
+        status: nextStatus,
+      },
+    });
+
+    const refreshed = await this.repo.findById(params.userId, plan.id, tx);
+    if (!refreshed) {
+      throw new NotFoundError("EMI plan not found after installment payment.");
+    }
+
+    return {
+      emiPlan: this.serializeDetail(refreshed),
+      installment: this.serializeInstallment(updatedInstallment),
+      payment: this.serializePayment(createdPayment),
+      entry: serializeJournalEntry(entry),
+    };
+  }
+
   async postInstallment(
     userId: string,
     emiPlanId: string,
@@ -648,6 +1049,7 @@ export class EmiService {
   ): Promise<{
     emiPlan: SerializedEmiPlanDetail;
     installment: SerializedEmiInstallment;
+    payment: SerializedEmiInstallmentPayment;
     entry: SerializedJournalEntry;
     replayed: boolean;
   }> {
@@ -656,6 +1058,7 @@ export class EmiService {
     const res = await this.ledgerService.runIdempotent<{
       emiPlan: SerializedEmiPlanDetail;
       installment: SerializedEmiInstallment;
+      payment: SerializedEmiInstallmentPayment;
       entry: SerializedJournalEntry;
     }>({
       userId,
@@ -664,190 +1067,76 @@ export class EmiService {
       path: `/api/v1/emis/${emiPlanId}/installments/${installmentNo}/post`,
       requestBody: input,
       execute: async (tx) => {
-        // Non-locking discovery so lock order CreditCard -> BankAccount -> EmiPlan -> EmiInstallment holds cleanly
-        const meta = await tx.emiPlan.findFirst({
-          where: { id: emiPlanId, userId },
-          select: { id: true, sourceType: true, creditCardId: true, bankAccountId: true },
-        });
-        if (!meta) {
-          throw new NotFoundError("EMI plan not found.");
-        }
-
-        if (meta.sourceType === "CREDIT_CARD" && input.bankAccountId) {
-          throw new ValidationError(
-            "bankAccountId override is not valid when posting a CREDIT_CARD EMI installment.",
-          );
-        }
-
-        let settlementLedgerAccountId: string;
-        if (meta.sourceType === "CREDIT_CARD") {
-          if (!meta.creditCardId) {
-            throw new LedgerInvariantError(
-              "EMI_MISSING_CARD",
-              "Credit card EMI missing card reference.",
-            );
-          }
-          const card = await this.repo.lockCreditCardForUpdate(tx, userId, meta.creditCardId);
-          if (!card) {
-            throw new NotFoundError("Credit card not found.");
-          }
-          if (card.isArchived) {
-            throw new ConflictError(
-              "ACCOUNT_ARCHIVED",
-              "Archived credit card cannot accept EMI installment postings.",
-            );
-          }
-          settlementLedgerAccountId = card.ledgerAccountId;
-        } else {
-          const bankId = input.bankAccountId ?? meta.bankAccountId;
-          if (!bankId) {
-            throw new LedgerInvariantError(
-              "EMI_MISSING_BANK",
-              "Bank loan EMI missing bank reference.",
-            );
-          }
-          const bank = await this.repo.lockBankAccountForUpdate(tx, userId, bankId);
-          if (!bank) {
-            throw new NotFoundError("Bank account not found.");
-          }
-          if (bank.isArchived) {
-            throw new ConflictError(
-              "ACCOUNT_ARCHIVED",
-              "Archived bank account cannot pay EMI installments.",
-            );
-          }
-          settlementLedgerAccountId = bank.ledgerAccountId;
-        }
-
-        const plan = await this.repo.lockEmiPlanForUpdate(tx, userId, emiPlanId);
-        if (!plan) {
-          throw new NotFoundError("EMI plan not found.");
-        }
-        const installments = await this.repo.lockEmiInstallmentsForUpdate(tx, userId, plan.id);
-
-        if (plan.status !== "ACTIVE") {
-          throw new ConflictError(
-            "EMI_NOT_ACTIVE",
-            `Cannot post installments for an EMI plan with status ${plan.status}.`,
-          );
-        }
-
-        const target = installments.find((i) => i.installmentNo === installmentNo);
-        if (!target) {
-          throw new NotFoundError(`Installment #${installmentNo} not found on this EMI plan.`);
-        }
-        if (target.status === "POSTED") {
-          throw new ConflictError(
-            "INSTALLMENT_ALREADY_POSTED",
-            `Installment #${installmentNo} has already been posted.`,
-          );
-        }
-        if (target.status !== "SCHEDULED") {
-          throw new ConflictError(
-            "INSTALLMENT_NOT_SCHEDULED",
-            `Installment #${installmentNo} has status ${target.status} and cannot be posted.`,
-          );
-        }
-
-        const firstScheduled = installments.find((i) => i.status === "SCHEDULED");
-        if (!firstScheduled || firstScheduled.installmentNo !== target.installmentNo) {
-          throw new ConflictError(
-            "EMI_INSTALLMENT_OUT_OF_ORDER",
-            `Installments must be posted sequentially. Next expected installment is #${firstScheduled?.installmentNo ?? "?"}.`,
-          );
-        }
-
-        const interestPlusGst = target.interestPaise + target.gstPaise;
-        let emiInterestLedgerId: string | null = null;
-        if (interestPlusGst > 0n) {
-          emiInterestLedgerId = await this.repo.resolveSystemExpenseLedgerId(tx, userId, [
-            "EMI Interest",
-            "Bank Charges",
-            "Other Expenses",
-          ]);
-          if (!emiInterestLedgerId) {
-            throw new LedgerInvariantError(
-              "MISSING_EXPENSE_CATEGORY",
-              "No expense category available to book EMI interest and GST.",
-            );
-          }
-        }
-
-        const lines: Array<{
-          ledgerAccountId: string;
-          direction: "DEBIT" | "CREDIT";
-          amountPaise: bigint;
-        }> = [
-          {
-            ledgerAccountId: plan.principalLedgerAcctId,
-            direction: "DEBIT",
-            amountPaise: target.principalPaise,
-          },
-        ];
-
-        if (emiInterestLedgerId && interestPlusGst > 0n) {
-          lines.push({
-            ledgerAccountId: emiInterestLedgerId,
-            direction: "DEBIT",
-            amountPaise: interestPlusGst,
-          });
-        }
-
-        lines.push({
-          ledgerAccountId: settlementLedgerAccountId,
-          direction: "CREDIT",
-          amountPaise: target.totalPaise,
-        });
-
-        const entry = await this.ledgerService.postEntryInTx(tx, {
+        const result = await this.executeInstallmentPaymentInTx(tx, {
           userId,
-          kind: "EMI_INSTALLMENT",
+          emiPlanId,
+          installmentNo,
+          requestedAmountPaise: null,
+          bankAccountId: input.bankAccountId,
           occurredAt,
-          description: `${plan.title} - Installment #${target.installmentNo}/${plan.tenureMonths}`,
-          merchant: plan.merchant ?? null,
-          notes: input.notes ?? null,
-          referenceNumber: input.referenceNumber ?? null,
-          idempotencyKey: idempotencyKey ?? null,
-          lines,
+          notes: input.notes,
+          referenceNumber: input.referenceNumber,
+          idempotencyKey,
         });
-
-        const updatedInstallment = await tx.emiInstallment.update({
-          where: { id: target.id },
-          data: {
-            status: "POSTED",
-            journalEntryId: entry.id,
-            postedAt: occurredAt,
-          },
-        });
-
-        const nextRemainingPrincipal = plan.remainingPrincipalPaise - target.principalPaise;
-        const hasMoreScheduled = installments.some(
-          (i) => i.installmentNo !== target.installmentNo && i.status === "SCHEDULED",
-        );
-        const nextStatus =
-          nextRemainingPrincipal === 0n && !hasMoreScheduled ? "COMPLETED" : "ACTIVE";
-
-        await tx.emiPlan.update({
-          where: { id: plan.id },
-          data: {
-            remainingPrincipalPaise: nextRemainingPrincipal,
-            status: nextStatus,
-          },
-        });
-
-        const refreshed = await this.repo.findById(userId, plan.id, tx);
-        if (!refreshed) {
-          throw new NotFoundError("EMI plan not found after installment posting.");
-        }
 
         return {
           statusCode: 201,
-          payload: {
-            emiPlan: this.serializeDetail(refreshed),
-            installment: this.serializeInstallment(updatedInstallment),
-            entry: serializeJournalEntry(entry),
-          },
-          journalEntryId: entry.id,
+          payload: result,
+          journalEntryId: result.entry.id,
+        };
+      },
+    });
+
+    return {
+      ...res.payload,
+      replayed: res.replayed,
+    };
+  }
+
+  async recordInstallmentPayment(
+    userId: string,
+    emiPlanId: string,
+    installmentNo: number,
+    input: RecordInstallmentPaymentInput,
+    idempotencyKey?: string,
+  ): Promise<{
+    emiPlan: SerializedEmiPlanDetail;
+    installment: SerializedEmiInstallment;
+    payment: SerializedEmiInstallmentPayment;
+    entry: SerializedJournalEntry;
+    replayed: boolean;
+  }> {
+    const requestedAmountPaise = parsePositivePaiseString(input.amountPaise);
+    const occurredAt = input.occurredAt ? new Date(input.occurredAt) : new Date();
+
+    const res = await this.ledgerService.runIdempotent<{
+      emiPlan: SerializedEmiPlanDetail;
+      installment: SerializedEmiInstallment;
+      payment: SerializedEmiInstallmentPayment;
+      entry: SerializedJournalEntry;
+    }>({
+      userId,
+      idempotencyKey,
+      method: "POST",
+      path: `/api/v1/emis/${emiPlanId}/installments/${installmentNo}/payments`,
+      requestBody: input,
+      execute: async (tx) => {
+        const result = await this.executeInstallmentPaymentInTx(tx, {
+          userId,
+          emiPlanId,
+          installmentNo,
+          requestedAmountPaise,
+          bankAccountId: input.bankAccountId,
+          occurredAt,
+          notes: input.notes,
+          referenceNumber: input.referenceNumber,
+          idempotencyKey,
+        });
+
+        return {
+          statusCode: 201,
+          payload: result,
+          journalEntryId: result.entry.id,
         };
       },
     });
@@ -933,6 +1222,7 @@ export class EmiService {
           throw new NotFoundError("EMI plan not found.");
         }
         const installments = await this.repo.lockEmiInstallmentsForUpdate(tx, userId, plan.id);
+        await this.repo.lockEmiInstallmentPaymentsForUpdate(tx, userId, plan.id);
 
         if (plan.status !== "ACTIVE") {
           throw new ConflictError(
@@ -947,9 +1237,20 @@ export class EmiService {
           );
         }
 
+        // Option F1: Include accrued unpaid interest & GST from any PARTIALLY_PAID installment;
+        // forgive all future SCHEDULED installments' interest & GST.
+        const partialInst = installments.find((i) => i.status === "PARTIALLY_PAID");
+        const accruedUnpaidInterestPaise = partialInst
+          ? partialInst.interestPaise - partialInst.paidInterestPaise
+          : 0n;
+        const accruedUnpaidGstPaise = partialInst
+          ? partialInst.gstPaise - partialInst.paidGstPaise
+          : 0n;
+        const totalFinancingArrearsPaise = accruedUnpaidInterestPaise + accruedUnpaidGstPaise;
+
         if (lockedCard) {
           // Moves remainingPrincipalPaise from active EMI liability to card liability (net 0);
-          // only foreclosureFeePaise consumes additional credit limit.
+          // only accrued financing arrears + foreclosureFeePaise draw additional credit limit.
           const activeEmiPrincipal = await this.repo.getActiveEmiPrincipalForCardInTx(
             tx,
             userId,
@@ -960,15 +1261,31 @@ export class EmiService {
             userId,
             lockedCard.ledgerAccountId,
           );
+          const additionalCreditNeeded = totalFinancingArrearsPaise + foreclosureFeePaise;
           const rawAvailable =
             lockedCard.creditLimitPaise - currentOutstanding - activeEmiPrincipal;
           const availableCredit = rawAvailable > 0n ? rawAvailable : 0n;
           if (
-            foreclosureFeePaise > 0n &&
-            currentOutstanding + activeEmiPrincipal + foreclosureFeePaise >
+            additionalCreditNeeded > 0n &&
+            currentOutstanding + activeEmiPrincipal + additionalCreditNeeded >
               lockedCard.creditLimitPaise
           ) {
-            throw new CreditLimitExceededError(availableCredit, foreclosureFeePaise);
+            throw new CreditLimitExceededError(availableCredit, additionalCreditNeeded);
+          }
+        }
+
+        let emiInterestLedgerId: string | null = null;
+        if (totalFinancingArrearsPaise > 0n) {
+          emiInterestLedgerId = await this.repo.resolveSystemExpenseLedgerId(tx, userId, [
+            "EMI Interest",
+            "Bank Charges",
+            "Other Expenses",
+          ]);
+          if (!emiInterestLedgerId) {
+            throw new LedgerInvariantError(
+              "MISSING_EXPENSE_CATEGORY",
+              "No expense category available to book accrued EMI interest and GST.",
+            );
           }
         }
 
@@ -987,7 +1304,8 @@ export class EmiService {
           }
         }
 
-        const totalSettlementPaise = plan.remainingPrincipalPaise + foreclosureFeePaise;
+        const totalSettlementPaise =
+          plan.remainingPrincipalPaise + totalFinancingArrearsPaise + foreclosureFeePaise;
         const lines: Array<{
           ledgerAccountId: string;
           direction: "DEBIT" | "CREDIT";
@@ -999,6 +1317,14 @@ export class EmiService {
             amountPaise: plan.remainingPrincipalPaise,
           },
         ];
+
+        if (emiInterestLedgerId && totalFinancingArrearsPaise > 0n) {
+          lines.push({
+            ledgerAccountId: emiInterestLedgerId,
+            direction: "DEBIT",
+            amountPaise: totalFinancingArrearsPaise,
+          });
+        }
 
         if (bankChargesLedgerId && foreclosureFeePaise > 0n) {
           lines.push({
@@ -1026,11 +1352,13 @@ export class EmiService {
           lines,
         });
 
-        const scheduledIds = installments.filter((i) => i.status === "SCHEDULED").map((i) => i.id);
-        if (scheduledIds.length > 0) {
+        const toForecloseIds = installments
+          .filter((i) => i.status === "SCHEDULED" || i.status === "PARTIALLY_PAID")
+          .map((i) => i.id);
+        if (toForecloseIds.length > 0) {
           await tx.emiInstallment.updateMany({
-            where: { id: { in: scheduledIds }, userId },
-            data: { status: "FORECLOSED" },
+            where: { id: { in: toForecloseIds }, userId },
+            data: { status: "FORECLOSED", journalEntryId: null },
           });
         }
 
@@ -1039,6 +1367,8 @@ export class EmiService {
           data: {
             status: "FORECLOSED",
             foreclosedPrincipalPaise: plan.remainingPrincipalPaise,
+            foreclosedInterestPaise: accruedUnpaidInterestPaise,
+            foreclosedGstPaise: accruedUnpaidGstPaise,
             foreclosureFeePaise,
             remainingPrincipalPaise: 0n,
             foreclosureEntryId: entry.id,
@@ -1055,8 +1385,10 @@ export class EmiService {
             metadata: {
               foreclosureEntryId: entry.id,
               foreclosedPrincipalPaise: paiseToString(plan.remainingPrincipalPaise),
+              foreclosedInterestPaise: paiseToString(accruedUnpaidInterestPaise),
+              foreclosedGstPaise: paiseToString(accruedUnpaidGstPaise),
               foreclosureFeePaise: paiseToString(foreclosureFeePaise),
-              foreclosedInstallmentsCount: scheduledIds.length,
+              foreclosedInstallmentsCount: toForecloseIds.length,
             },
           },
         });
@@ -1084,22 +1416,17 @@ export class EmiService {
   }
 
   /**
-   * Side-effect handler registered with LedgerService.voidEntry inside the same database transaction.
-   * Enforces:
-   * 1. Converted card purchase cannot be reversed while EMI is active.
-   * 2. Initial EMI creation/conversion cannot be reversed if installments are posted or foreclosed.
-   * 3. Posted installments can only be reversed in strict LIFO order, and never after foreclosure.
-   * 4. Foreclosure reversal restores the EMI plan from FORECLOSED back to ACTIVE.
+   * Pre-reversal lock & guard hook executed BEFORE LedgerService.voidEntry calls postEntryInTx,
+   * ensuring canonical lock order EmiPlan -> EmiInstallment -> EmiInstallmentPayment -> LedgerAccount.
    */
-  async handleEntryReversalInTx(
+  async handlePreReversalInTx(
     tx: Prisma.TransactionClient,
     params: {
       userId: string;
       originalEntryId: string;
-      reversalEntryId: string;
     },
   ): Promise<void> {
-    // 1. Protect purchase that currently backs a non-cancelled EMI conversion
+    // 1. Protect purchase backing a non-cancelled EMI conversion
     const convertedPlan = await tx.emiPlan.findFirst({
       where: {
         userId: params.userId,
@@ -1115,7 +1442,122 @@ export class EmiService {
       );
     }
 
-    // 2. Check if reversing an EmiPlan's initialEntryId (creation/conversion)
+    // 2. Initial creation / conversion entry lock & guard
+    const initialPlanMeta = await tx.emiPlan.findFirst({
+      where: { userId: params.userId, initialEntryId: params.originalEntryId },
+      select: { id: true },
+    });
+    if (initialPlanMeta) {
+      const plan = await this.repo.lockEmiPlanForUpdate(tx, params.userId, initialPlanMeta.id);
+      if (!plan) {
+        return;
+      }
+      const installments = await this.repo.lockEmiInstallmentsForUpdate(tx, params.userId, plan.id);
+      const payments = await this.repo.lockEmiInstallmentPaymentsForUpdate(
+        tx,
+        params.userId,
+        plan.id,
+      );
+      if (
+        plan.status === "FORECLOSED" ||
+        installments.some(
+          (i) =>
+            i.status === "POSTED" || i.status === "PARTIALLY_PAID" || i.status === "FORECLOSED",
+        ) ||
+        payments.some((p) => p.reversedByEntryId === null)
+      ) {
+        throw new ConflictError(
+          "EMI_HAS_POSTED_INSTALLMENTS",
+          "Cannot reverse EMI creation or conversion while installments or payments are active or the plan is foreclosed. Reverse them first.",
+        );
+      }
+      return;
+    }
+
+    // 3. Payment / installment entry lock & global LIFO guard
+    const paymentMeta = await tx.emiInstallmentPayment.findFirst({
+      where: {
+        userId: params.userId,
+        journalEntryId: params.originalEntryId,
+      },
+      select: { id: true, emiPlanId: true },
+    });
+    if (paymentMeta) {
+      const plan = await this.repo.lockEmiPlanForUpdate(tx, params.userId, paymentMeta.emiPlanId);
+      if (!plan) {
+        return;
+      }
+      const installments = await this.repo.lockEmiInstallmentsForUpdate(tx, params.userId, plan.id);
+      const payments = await this.repo.lockEmiInstallmentPaymentsForUpdate(
+        tx,
+        params.userId,
+        plan.id,
+      );
+
+      if (plan.status === "FORECLOSED") {
+        throw new ConflictError(
+          "EMI_ALREADY_FORECLOSED",
+          "Cannot reverse an EMI installment payment after foreclosure. Reverse the foreclosure entry first.",
+        );
+      }
+
+      const instNoById = new Map(installments.map((i) => [i.id, i.installmentNo]));
+      const activePayments = payments
+        .filter((p) => p.reversedByEntryId === null)
+        .sort((a, b) => {
+          const instDiff =
+            (instNoById.get(a.emiInstallmentId) ?? 0) - (instNoById.get(b.emiInstallmentId) ?? 0);
+          return instDiff !== 0 ? instDiff : a.paymentSequence - b.paymentSequence;
+        });
+
+      const latestActive = activePayments[activePayments.length - 1];
+      if (!latestActive || latestActive.id !== paymentMeta.id) {
+        const latestInstNo = latestActive
+          ? (instNoById.get(latestActive.emiInstallmentId) ?? "?")
+          : "?";
+        throw new ConflictError(
+          "EMI_REVERSAL_OUT_OF_ORDER",
+          `Only the latest active EMI payment (installment #${latestInstNo}, payment #${latestActive?.paymentSequence ?? "?"}) can be reversed (LIFO order).`,
+        );
+      }
+      return;
+    }
+
+    // 4. Foreclosure entry lock & guard
+    const foreclosedPlanMeta = await tx.emiPlan.findFirst({
+      where: { userId: params.userId, foreclosureEntryId: params.originalEntryId },
+      select: { id: true },
+    });
+    if (foreclosedPlanMeta) {
+      const plan = await this.repo.lockEmiPlanForUpdate(tx, params.userId, foreclosedPlanMeta.id);
+      if (!plan) {
+        return;
+      }
+      await this.repo.lockEmiInstallmentsForUpdate(tx, params.userId, plan.id);
+      await this.repo.lockEmiInstallmentPaymentsForUpdate(tx, params.userId, plan.id);
+
+      if (plan.status !== "FORECLOSED" || plan.foreclosedPrincipalPaise === null) {
+        throw new ConflictError(
+          "INVALID_FORECLOSURE_REVERSAL",
+          "EMI plan is not in FORECLOSED state.",
+        );
+      }
+    }
+  }
+
+  /**
+   * Post-entry reversal state updater registered with LedgerService.voidEntry inside the same DB transaction.
+   * Domain row locks and ordering validations were already executed in handlePreReversalInTx.
+   */
+  async handleEntryReversalInTx(
+    tx: Prisma.TransactionClient,
+    params: {
+      userId: string;
+      originalEntryId: string;
+      reversalEntryId: string;
+    },
+  ): Promise<void> {
+    // 1. Reversing initial creation / conversion
     const initialPlanMeta = await tx.emiPlan.findFirst({
       where: {
         userId: params.userId,
@@ -1128,20 +1570,9 @@ export class EmiService {
       if (!plan) {
         return;
       }
-      const installments = await this.repo.lockEmiInstallmentsForUpdate(tx, params.userId, plan.id);
-      if (
-        plan.status === "FORECLOSED" ||
-        installments.some((i) => i.status === "POSTED" || i.status === "FORECLOSED")
-      ) {
-        throw new ConflictError(
-          "EMI_HAS_POSTED_INSTALLMENTS",
-          "Cannot reverse EMI creation or conversion while installments are posted or the plan is foreclosed. Reverse them first.",
-        );
-      }
-
       await tx.emiInstallment.updateMany({
         where: { emiPlanId: plan.id, userId: params.userId },
-        data: { status: "CANCELLED" },
+        data: { status: "CANCELLED", journalEntryId: null, postedAt: null },
       });
 
       await tx.emiPlan.update({
@@ -1154,45 +1585,44 @@ export class EmiService {
       return;
     }
 
-    // 3. Check if reversing a posted EmiInstallment's journalEntryId
-    const postedInstMeta = await tx.emiInstallment.findFirst({
+    // 2. Reversing an EmiInstallmentPayment entry
+    const targetPayment = await tx.emiInstallmentPayment.findFirst({
       where: {
         userId: params.userId,
         journalEntryId: params.originalEntryId,
       },
-      select: { id: true, emiPlanId: true, installmentNo: true },
     });
-    if (postedInstMeta) {
-      const plan = await this.repo.lockEmiPlanForUpdate(
-        tx,
-        params.userId,
-        postedInstMeta.emiPlanId,
-      );
+    if (targetPayment) {
+      const plan = await this.repo.lockEmiPlanForUpdate(tx, params.userId, targetPayment.emiPlanId);
       if (!plan) {
         return;
       }
       const installments = await this.repo.lockEmiInstallmentsForUpdate(tx, params.userId, plan.id);
-
-      if (plan.status === "FORECLOSED") {
-        throw new ConflictError(
-          "EMI_ALREADY_FORECLOSED",
-          "Cannot reverse an EMI installment after foreclosure. Reverse the foreclosure entry first.",
-        );
+      const targetInst = installments.find((i) => i.id === targetPayment.emiInstallmentId);
+      if (!targetInst) {
+        throw new NotFoundError("Installment for reversed EMI payment not found.");
       }
 
-      const postedInstallments = installments.filter((i) => i.status === "POSTED");
-      const highestPosted = postedInstallments[postedInstallments.length - 1];
-      if (!highestPosted || highestPosted.id !== postedInstMeta.id) {
-        throw new ConflictError(
-          "EMI_REVERSAL_OUT_OF_ORDER",
-          `Only the latest posted EMI installment (#${highestPosted?.installmentNo ?? "?"}) can be reversed (LIFO order).`,
-        );
-      }
+      await tx.emiInstallmentPayment.update({
+        where: { id: targetPayment.id },
+        data: { reversedByEntryId: params.reversalEntryId },
+      });
+
+      const nextPaidGst = targetInst.paidGstPaise - targetPayment.gstAllocatedPaise;
+      const nextPaidInterest = targetInst.paidInterestPaise - targetPayment.interestAllocatedPaise;
+      const nextPaidPrincipal =
+        targetInst.paidPrincipalPaise - targetPayment.principalAllocatedPaise;
+      const nextPaidTotal = targetInst.paidTotalPaise - targetPayment.amountPaise;
+      const nextInstStatus = nextPaidTotal === 0n ? "SCHEDULED" : "PARTIALLY_PAID";
 
       await tx.emiInstallment.update({
-        where: { id: highestPosted.id },
+        where: { id: targetInst.id },
         data: {
-          status: "SCHEDULED",
+          paidGstPaise: nextPaidGst,
+          paidInterestPaise: nextPaidInterest,
+          paidPrincipalPaise: nextPaidPrincipal,
+          paidTotalPaise: nextPaidTotal,
+          status: nextInstStatus,
           journalEntryId: null,
           postedAt: null,
         },
@@ -1202,13 +1632,14 @@ export class EmiService {
         where: { id: plan.id },
         data: {
           status: "ACTIVE",
-          remainingPrincipalPaise: plan.remainingPrincipalPaise + highestPosted.principalPaise,
+          remainingPrincipalPaise:
+            plan.remainingPrincipalPaise + targetPayment.principalAllocatedPaise,
         },
       });
       return;
     }
 
-    // 4. Check if reversing an EmiPlan's foreclosureEntryId
+    // 3. Reversing an EmiPlan foreclosureEntryId
     const foreclosedPlanMeta = await tx.emiPlan.findFirst({
       where: {
         userId: params.userId,
@@ -1231,11 +1662,24 @@ export class EmiService {
         );
       }
 
-      const foreclosedIds = installments.filter((i) => i.status === "FORECLOSED").map((i) => i.id);
-      if (foreclosedIds.length > 0) {
+      const foreclosedInsts = installments.filter((i) => i.status === "FORECLOSED");
+      const toPartiallyPaidIds = foreclosedInsts
+        .filter((i) => i.paidTotalPaise > 0n)
+        .map((i) => i.id);
+      const toScheduledIds = foreclosedInsts
+        .filter((i) => i.paidTotalPaise === 0n)
+        .map((i) => i.id);
+
+      if (toPartiallyPaidIds.length > 0) {
         await tx.emiInstallment.updateMany({
-          where: { id: { in: foreclosedIds }, userId: params.userId },
-          data: { status: "SCHEDULED" },
+          where: { id: { in: toPartiallyPaidIds }, userId: params.userId },
+          data: { status: "PARTIALLY_PAID", journalEntryId: null },
+        });
+      }
+      if (toScheduledIds.length > 0) {
+        await tx.emiInstallment.updateMany({
+          where: { id: { in: toScheduledIds }, userId: params.userId },
+          data: { status: "SCHEDULED", journalEntryId: null },
         });
       }
 
@@ -1245,6 +1689,8 @@ export class EmiService {
           status: "ACTIVE",
           remainingPrincipalPaise: restoredPrincipal,
           foreclosedPrincipalPaise: null,
+          foreclosedInterestPaise: null,
+          foreclosedGstPaise: null,
           foreclosureFeePaise: null,
           foreclosureEntryId: null,
           foreclosedAt: null,
@@ -1260,7 +1706,7 @@ export class EmiService {
           metadata: {
             reversalEntryId: params.reversalEntryId,
             restoredPrincipalPaise: paiseToString(restoredPrincipal),
-            restoredInstallmentsCount: foreclosedIds.length,
+            restoredInstallmentsCount: foreclosedInsts.length,
           },
         },
       });

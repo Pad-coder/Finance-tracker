@@ -11,6 +11,7 @@ export interface DatabaseHandle {
 export function createDatabase(connectionString: string): DatabaseHandle {
   const pool = new pg.Pool({
     connectionString,
+    options: "-c TimeZone=UTC",
     max: 15,
     idleTimeoutMillis: 30_000,
     connectionTimeoutMillis: 10_000,

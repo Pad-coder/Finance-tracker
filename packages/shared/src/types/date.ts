@@ -43,3 +43,23 @@ export function parseCalendarDateString(dateStr: string): Date {
   }
   return parsed;
 }
+
+/**
+ * Converts a UTC-midnight calendar date (e.g. 2026-03-01T00:00:00Z representing IST date)
+ * into the UTC Date instant corresponding to `hourIst:minuteIst` in Asia/Kolkata (UTC+05:30).
+ * Independent of host OS or Node.js TZ environment settings.
+ */
+export function istDateAtTimeToUtc(
+  calendarDateUtcMidnight: Date,
+  hourIst = 9,
+  minuteIst = 0,
+): Date {
+  if (!Number.isInteger(hourIst) || hourIst < 0 || hourIst > 23) {
+    throw new Error(`Invalid IST hour: ${hourIst}. Must be 0..23.`);
+  }
+  if (!Number.isInteger(minuteIst) || minuteIst < 0 || minuteIst > 59) {
+    throw new Error(`Invalid IST minute: ${minuteIst}. Must be 0..59.`);
+  }
+  const offsetWithinDayMs = (hourIst * 60 + minuteIst) * 60 * 1000;
+  return new Date(calendarDateUtcMidnight.getTime() - IST_OFFSET_MS + offsetWithinDayMs);
+}

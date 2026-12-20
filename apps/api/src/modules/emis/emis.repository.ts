@@ -3,6 +3,7 @@ import type {
   CreditCard,
   EmiCreationMode,
   EmiInstallment,
+  EmiInstallmentPayment,
   EmiPlan,
   EmiSourceType,
   EmiStatus,
@@ -10,6 +11,10 @@ import type {
   Prisma,
   PrismaClient,
 } from "@prisma/client";
+
+export type EmiInstallmentPaymentWithInst = EmiInstallmentPayment & {
+  emiInstallment: { installmentNo: number };
+};
 
 export type EmiPlanWithDetails = EmiPlan & {
   installments: EmiInstallment[];
@@ -84,6 +89,21 @@ export class EmiRepository {
       WHERE "emiPlanId" = ${emiPlanId}::uuid
         AND "userId" = ${userId}::uuid
       ORDER BY "installmentNo" ASC
+      FOR UPDATE
+    `;
+  }
+
+  async lockEmiInstallmentPaymentsForUpdate(
+    tx: Prisma.TransactionClient,
+    userId: string,
+    emiPlanId: string,
+  ): Promise<EmiInstallmentPayment[]> {
+    return tx.$queryRaw<EmiInstallmentPayment[]>`
+      SELECT *
+      FROM "EmiInstallmentPayment"
+      WHERE "emiPlanId" = ${emiPlanId}::uuid
+        AND "userId" = ${userId}::uuid
+      ORDER BY id ASC
       FOR UPDATE
     `;
   }
@@ -305,5 +325,112 @@ export class EmiRepository {
     ]);
 
     return { items, total };
+  }
+
+  async createInstallmentPayment(
+    tx: Prisma.TransactionClient,
+    data: {
+      userId: string;
+      emiPlanId: string;
+      emiInstallmentId: string;
+      paymentSequence: number;
+      amountPaise: bigint;
+      gstAllocatedPaise: bigint;
+      interestAllocatedPaise: bigint;
+      principalAllocatedPaise: bigint;
+      bankAccountId: string | null;
+      creditCardId: string | null;
+      journalEntryId: string;
+      paidAt: Date;
+    },
+  ): Promise<EmiInstallmentPaymentWithInst> {
+    return tx.emiInstallmentPayment.create({
+      data: {
+        userId: data.userId,
+        emiPlanId: data.emiPlanId,
+        emiInstallmentId: data.emiInstallmentId,
+        paymentSequence: data.paymentSequence,
+        amountPaise: data.amountPaise,
+        gstAllocatedPaise: data.gstAllocatedPaise,
+        interestAllocatedPaise: data.interestAllocatedPaise,
+        principalAllocatedPaise: data.principalAllocatedPaise,
+        bankAccountId: data.bankAccountId,
+        creditCardId: data.creditCardId,
+        journalEntryId: data.journalEntryId,
+        paidAt: data.paidAt,
+      },
+      include: {
+        emiInstallment: { select: { installmentNo: true } },
+      },
+    });
+  }
+
+  async listPaymentsByPlan(
+    userId: string,
+    emiPlanId: string,
+    filter: {
+      installmentNo?: number;
+      includeReversed: boolean;
+      page: number;
+      limit: number;
+    },
+  ): Promise<{ items: EmiInstallmentPaymentWithInst[]; total: number }> {
+    const where: Prisma.EmiInstallmentPaymentWhereInput = {
+      userId,
+      emiPlanId,
+      ...(filter.includeReversed ? {} : { reversedByEntryId: null }),
+      ...(filter.installmentNo !== undefined
+        ? { emiInstallment: { installmentNo: filter.installmentNo } }
+        : {}),
+    };
+
+    const skip = (filter.page - 1) * filter.limit;
+    const [items, total] = await Promise.all([
+      this.prisma.emiInstallmentPayment.findMany({
+        where,
+        include: {
+          emiInstallment: { select: { installmentNo: true } },
+        },
+        orderBy: [{ paidAt: "desc" }, { paymentSequence: "desc" }, { id: "asc" }],
+        skip,
+        take: filter.limit,
+      }),
+      this.prisma.emiInstallmentPayment.count({ where }),
+    ]);
+
+    return { items, total };
+  }
+
+  async listPaymentsByInstallment(
+    userId: string,
+    emiPlanId: string,
+    emiInstallmentId: string,
+    includeReversed: boolean,
+  ): Promise<EmiInstallmentPaymentWithInst[]> {
+    return this.prisma.emiInstallmentPayment.findMany({
+      where: {
+        userId,
+        emiPlanId,
+        emiInstallmentId,
+        ...(includeReversed ? {} : { reversedByEntryId: null }),
+      },
+      include: {
+        emiInstallment: { select: { installmentNo: true } },
+      },
+      orderBy: [{ paymentSequence: "asc" }, { id: "asc" }],
+    });
+  }
+
+  async findPaymentById(
+    userId: string,
+    emiPlanId: string,
+    paymentId: string,
+  ): Promise<EmiInstallmentPaymentWithInst | null> {
+    return this.prisma.emiInstallmentPayment.findFirst({
+      where: { id: paymentId, emiPlanId, userId },
+      include: {
+        emiInstallment: { select: { installmentNo: true } },
+      },
+    });
   }
 }

@@ -85,6 +85,15 @@ export function computeNaturalDelta(
   return direction === "CREDIT" ? amountPaise : -amountPaise;
 }
 
+export type PreReversalHandler = (
+  tx: Prisma.TransactionClient,
+  params: {
+    userId: string;
+    originalEntryId: string;
+    originalKind: TransactionKind;
+  },
+) => Promise<void>;
+
 export type ReversalSideEffectHandler = (
   tx: Prisma.TransactionClient,
   params: {

@@ -35,6 +35,7 @@ import {
   isDebitNormalAccount,
   type AccountReconciliationDiscrepancy,
   type PostEntryCommand,
+  type PreReversalHandler,
   type ReconciliationReport,
   type ReversalSideEffectHandler,
   type SerializedJournalEntry,
@@ -68,12 +69,17 @@ export function serializeJournalEntry(entry: JournalEntryWithLines): SerializedJ
 }
 
 export class LedgerService {
+  private readonly preReversalHandlers: PreReversalHandler[] = [];
   private readonly reversalHandlers: ReversalSideEffectHandler[] = [];
 
   constructor(
     private readonly prisma: PrismaClient,
     private readonly repo: LedgerRepository,
   ) {}
+
+  registerPreReversalHandler(handler: PreReversalHandler): void {
+    this.preReversalHandlers.push(handler);
+  }
 
   registerReversalSideEffectHandler(handler: ReversalSideEffectHandler): void {
     this.reversalHandlers.push(handler);
@@ -1018,6 +1024,15 @@ export class LedgerService {
         const original = await this.repo.findEntryWithLinesInTx(tx, userId, entryId);
         if (!original) {
           throw new NotFoundError("Transaction not found.");
+        }
+
+        // Execute pre-reversal domain locks and guards BEFORE postEntryInTx locks LedgerAccounts
+        for (const preHandler of this.preReversalHandlers) {
+          await preHandler(tx, {
+            userId,
+            originalEntryId: original.id,
+            originalKind: original.kind,
+          });
         }
 
         const reversalLines = original.lines.map((line) => ({

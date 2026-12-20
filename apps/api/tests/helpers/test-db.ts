@@ -27,6 +27,7 @@ export function createTestContext(): TestContext {
   const db = createDatabase(env.DATABASE_URL);
   const app = createApp({
     prisma: db.prisma,
+    pool: db.pool,
     env,
     authRateLimitMax: 1000,
   });
@@ -40,9 +41,11 @@ export async function cleanTestDatabase(db: DatabaseHandle): Promise<void> {
       "AuditLog",
       "IdempotencyRecord",
       "NetWorthSnapshot",
+      "ReminderDeviceCursor",
       "Reminder",
       "SubscriptionPayment",
       "Subscription",
+      "EmiInstallmentPayment",
       "EmiInstallment",
       "EmiPlan",
       "Budget",

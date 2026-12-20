@@ -128,6 +128,52 @@ export interface BankAccountDto {
   updatedAt: string;
 }
 
+export type CardNetworkDto = "VISA" | "MASTERCARD" | "RUPAY" | "AMEX" | "DINERS" | "OTHER";
+
+export interface CreditCardDto {
+  id: string;
+  ledgerAccountId: string;
+  issuerBank: string;
+  cardName: string;
+  displayName: string | null;
+  last4: string;
+  network: CardNetworkDto;
+  creditLimitPaise: string;
+  outstandingPaise: string;
+  availableCreditPaise: string;
+  statementCycleDay: number;
+  gracePeriodDays: number;
+  minDuePercentBps: number;
+  minDueFloorPaise: string;
+  isArchived: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CreateCreditCardPayload {
+  issuerBank: string;
+  cardName: string;
+  displayName?: string | null;
+  last4: string;
+  network: CardNetworkDto;
+  creditLimitPaise: string;
+  statementCycleDay: number;
+  gracePeriodDays?: number;
+  openingDate?: string;
+  openingBalancePaise?: string;
+}
+
+export interface UpdateCreditCardPayload {
+  issuerBank?: string;
+  cardName?: string;
+  displayName?: string | null;
+  last4?: string;
+  network?: CardNetworkDto;
+  creditLimitPaise?: string;
+  statementCycleDay?: number;
+  gracePeriodDays?: number;
+}
+
 export const financeApi = {
   listAccounts: () => authClient.get<BankAccountDto[]>("/api/v1/accounts"),
 
@@ -135,6 +181,19 @@ export const financeApi = {
     authClient.post<BankAccountDto>("/api/v1/accounts", payload, {
       headers: { "Idempotency-Key": idempotencyKey },
     }),
+
+  listCreditCards: () => authClient.get<CreditCardDto[]>("/api/v1/credit-cards"),
+
+  createCreditCard: (payload: CreateCreditCardPayload, idempotencyKey: string) =>
+    authClient.post<CreditCardDto>("/api/v1/credit-cards", payload, {
+      headers: { "Idempotency-Key": idempotencyKey },
+    }),
+
+  updateCreditCard: (id: string, payload: UpdateCreditCardPayload) =>
+    authClient.patch<CreditCardDto>(`/api/v1/credit-cards/${encodeURIComponent(id)}`, payload),
+
+  archiveCreditCard: (id: string) =>
+    authClient.post<CreditCardDto>(`/api/v1/credit-cards/${encodeURIComponent(id)}/archive`),
 
   getDashboard: (monthKey?: string) =>
     authClient.get<DashboardSummaryDto>(

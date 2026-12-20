@@ -8,7 +8,7 @@ const logger = createLogger(env.NODE_ENV);
 const db = createDatabase(env.DATABASE_URL);
 const app = createApp({ prisma: db.prisma, pool: db.pool, env });
 
-const server = app.listen(env.PORT, () => {
+const server = app.listen(env.PORT, "0.0.0.0", () => {
   logger.info("RupeeLedger API is running");
   logger.info({ port: env.PORT, env: env.NODE_ENV }, "RupeeLedger API listening");
 });

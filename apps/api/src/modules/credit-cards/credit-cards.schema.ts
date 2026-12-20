@@ -15,6 +15,7 @@ const cycleDaySchema = z
 export const createCreditCardSchema = z.object({
   issuerBank: z.string().trim().min(1, "Issuer bank is required.").max(100),
   cardName: z.string().trim().min(1, "Card name is required.").max(100),
+  displayName: z.string().trim().min(1).max(100).nullable().optional(),
   last4: z
     .string()
     .trim()
@@ -40,6 +41,7 @@ export const createCreditCardSchema = z.object({
 export const updateCreditCardSchema = z.object({
   issuerBank: z.string().trim().min(1).max(100).optional(),
   cardName: z.string().trim().min(1).max(100).optional(),
+  displayName: z.string().trim().min(1).max(100).nullable().optional(),
   last4: z
     .string()
     .trim()

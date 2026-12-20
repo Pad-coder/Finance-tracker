@@ -9,13 +9,18 @@ import {
 } from "../../middleware/validate.js";
 import { ImportsController } from "./imports.controller.js";
 import {
+  approveDiscoveredCardSchema,
   confirmCandidateSchema,
   csvCommitSchema,
   csvPreviewSchema,
   editCandidateSchema,
   linkCandidateSchema,
+  linkDiscoveredCardSchema,
   listBatchesQuerySchema,
   listCandidatesQuerySchema,
+  listCategoryRulesQuerySchema,
+  listDiscoveredCardsQuerySchema,
+  purgePendingCandidatesSchema,
   rejectCandidateSchema,
   smsBatchIngestSchema,
 } from "./imports.schema.js";
@@ -63,6 +68,12 @@ export function createImportsRouter(
   router.get("/batches/:id", validateParams(uuidParamSchema), controller.getBatchById);
 
   router.get("/candidates", validateQuery(listCandidatesQuerySchema), controller.listCandidates);
+  // Register /candidates/pending BEFORE /candidates/:id so "pending" never hits uuidParamSchema
+  router.delete(
+    "/candidates/pending",
+    validateBody(purgePendingCandidatesSchema),
+    controller.purgePendingCandidates,
+  );
   router.patch(
     "/candidates/:id",
     validateParams(uuidParamSchema),
@@ -86,6 +97,40 @@ export function createImportsRouter(
     validateParams(uuidParamSchema),
     validateBody(rejectCandidateSchema),
     controller.rejectCandidate,
+  );
+
+  router.get(
+    "/discovered-cards",
+    validateQuery(listDiscoveredCardsQuerySchema),
+    controller.listDiscoveredCards,
+  );
+  router.post(
+    "/discovered-cards/:id/approve",
+    validateParams(uuidParamSchema),
+    validateBody(approveDiscoveredCardSchema),
+    controller.approveDiscoveredCard,
+  );
+  router.post(
+    "/discovered-cards/:id/link",
+    validateParams(uuidParamSchema),
+    validateBody(linkDiscoveredCardSchema),
+    controller.linkDiscoveredCard,
+  );
+  router.post(
+    "/discovered-cards/:id/ignore",
+    validateParams(uuidParamSchema),
+    controller.ignoreDiscoveredCard,
+  );
+
+  router.get(
+    "/category-rules",
+    validateQuery(listCategoryRulesQuerySchema),
+    controller.listCategoryRules,
+  );
+  router.delete(
+    "/category-rules/:id",
+    validateParams(uuidParamSchema),
+    controller.deleteCategoryRule,
   );
 
   return router;

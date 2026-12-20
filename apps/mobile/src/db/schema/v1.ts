@@ -345,7 +345,56 @@ export const V2_IMPORT_CANDIDATES_SCHEMA: SqliteMigration = {
   ],
 };
 
+export const V3_SMS_INTELLIGENCE_SCHEMA: SqliteMigration = {
+  version: 3,
+  name: "sms_card_intelligence_and_discovered_cards",
+  statements: [
+    `ALTER TABLE cached_credit_cards ADD COLUMN display_name TEXT`,
+    `ALTER TABLE cached_import_candidates ADD COLUMN detected_event_type TEXT NOT NULL DEFAULT 'EXPENSE'`,
+    `ALTER TABLE cached_import_candidates ADD COLUMN edited_event_type TEXT`,
+    `ALTER TABLE cached_import_candidates ADD COLUMN possible_event_types_json TEXT`,
+    `ALTER TABLE cached_import_candidates ADD COLUMN source_account_last4 TEXT`,
+    `ALTER TABLE cached_import_candidates ADD COLUMN destination_account_last4 TEXT`,
+    `ALTER TABLE cached_import_candidates ADD COLUMN ambiguous_card_suffixes_json TEXT`,
+    `ALTER TABLE cached_import_candidates ADD COLUMN bank_code TEXT`,
+    `ALTER TABLE cached_import_candidates ADD COLUMN bank_name TEXT`,
+    `ALTER TABLE cached_import_candidates ADD COLUMN card_product_name TEXT`,
+    `ALTER TABLE cached_import_candidates ADD COLUMN discovered_card_id TEXT`,
+    `ALTER TABLE cached_import_candidates ADD COLUMN normalized_merchant TEXT`,
+    `ALTER TABLE cached_import_candidates ADD COLUMN merchant_kind TEXT`,
+    `ALTER TABLE cached_import_candidates ADD COLUMN is_opaque_merchant INTEGER NOT NULL DEFAULT 0`,
+    `ALTER TABLE cached_import_candidates ADD COLUMN suggested_category_reason TEXT`,
+    `ALTER TABLE cached_import_candidates ADD COLUMN review_reason TEXT`,
+    `CREATE TABLE IF NOT EXISTS cached_discovered_cards (
+      user_id TEXT NOT NULL,
+      id TEXT NOT NULL,
+      bank_code TEXT,
+      issuer_bank TEXT NOT NULL,
+      card_product_name TEXT,
+      last4 TEXT NOT NULL,
+      status TEXT NOT NULL,
+      matched_credit_card_id TEXT,
+      source_candidate_id TEXT,
+      sample_sender_id TEXT,
+      detection_count INTEGER NOT NULL DEFAULT 1,
+      first_seen_at TEXT NOT NULL,
+      last_seen_at TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (user_id, id)
+    )`,
+    `CREATE TABLE IF NOT EXISTS app_sms_preferences (
+      user_id TEXT PRIMARY KEY,
+      enabled INTEGER NOT NULL DEFAULT 0,
+      permission_status TEXT NOT NULL DEFAULT 'UNASKED',
+      last_scan_ms TEXT,
+      updated_at TEXT NOT NULL
+    )`,
+  ],
+};
+
 export const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
   V1_INITIAL_SCHEMA,
   V2_IMPORT_CANDIDATES_SCHEMA,
+  V3_SMS_INTELLIGENCE_SCHEMA,
 ];

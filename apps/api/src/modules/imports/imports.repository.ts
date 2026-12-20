@@ -1,8 +1,12 @@
 import type {
+  CategoryKind,
+  DiscoveredCardCandidate,
+  DiscoveredCardStatus,
   ImportBatch,
   ImportCandidate,
   ImportCandidateStatus,
   ImportSourceType,
+  MerchantCategoryRule,
   Prisma,
   PrismaClient,
 } from "@prisma/client";
@@ -22,6 +26,21 @@ export class ImportsRepository {
       FROM "ImportCandidate"
       WHERE "userId" = ${userId}::uuid
         AND id = ${candidateId}::uuid
+      FOR UPDATE
+    `;
+    return rows[0] ?? null;
+  }
+
+  async lockDiscoveredCardForUpdate(
+    tx: Prisma.TransactionClient,
+    userId: string,
+    discoveredCardId: string,
+  ): Promise<DiscoveredCardCandidate | null> {
+    const rows = await tx.$queryRaw<DiscoveredCardCandidate[]>`
+      SELECT *
+      FROM "DiscoveredCardCandidate"
+      WHERE "userId" = ${userId}::uuid
+        AND id = ${discoveredCardId}::uuid
       FOR UPDATE
     `;
     return rows[0] ?? null;
@@ -124,6 +143,25 @@ export class ImportsRepository {
     return rows[0]?.id ?? null;
   }
 
+  async findActiveCategoryRule(
+    tx: Prisma.TransactionClient,
+    userId: string,
+    normalizedMerchant: string,
+    categoryKind: CategoryKind,
+  ): Promise<(MerchantCategoryRule & { category: { id: string; isArchived: boolean } }) | null> {
+    return tx.merchantCategoryRule.findFirst({
+      where: {
+        userId,
+        normalizedMerchant,
+        categoryKind,
+        isActive: true,
+      },
+      include: {
+        category: { select: { id: true, isArchived: true } },
+      },
+    });
+  }
+
   async listBatches(
     userId: string,
     page: number,
@@ -182,6 +220,57 @@ export class ImportsRepository {
         take: filters.limit,
       }),
       this.prisma.importCandidate.count({ where }),
+    ]);
+    return { items, total };
+  }
+
+  async listDiscoveredCards(
+    userId: string,
+    filters: { status?: DiscoveredCardStatus; page: number; limit: number },
+  ): Promise<{ items: DiscoveredCardCandidate[]; total: number }> {
+    const where: Prisma.DiscoveredCardCandidateWhereInput = {
+      userId,
+      ...(filters.status ? { status: filters.status } : {}),
+    };
+    const skip = (filters.page - 1) * filters.limit;
+    const [items, total] = await Promise.all([
+      this.prisma.discoveredCardCandidate.findMany({
+        where,
+        orderBy: [{ lastSeenAt: "desc" }, { createdAt: "desc" }],
+        skip,
+        take: filters.limit,
+      }),
+      this.prisma.discoveredCardCandidate.count({ where }),
+    ]);
+    return { items, total };
+  }
+
+  async listCategoryRules(
+    userId: string,
+    filters: { search?: string; categoryKind?: "INCOME" | "EXPENSE"; page: number; limit: number },
+  ): Promise<{ items: MerchantCategoryRule[]; total: number }> {
+    const where: Prisma.MerchantCategoryRuleWhereInput = {
+      userId,
+      isActive: true,
+      ...(filters.categoryKind ? { categoryKind: filters.categoryKind } : {}),
+      ...(filters.search
+        ? {
+            OR: [
+              { normalizedMerchant: { contains: filters.search, mode: "insensitive" } },
+              { originalMerchantExample: { contains: filters.search, mode: "insensitive" } },
+            ],
+          }
+        : {}),
+    };
+    const skip = (filters.page - 1) * filters.limit;
+    const [items, total] = await Promise.all([
+      this.prisma.merchantCategoryRule.findMany({
+        where,
+        orderBy: [{ matchCount: "desc" }, { updatedAt: "desc" }],
+        skip,
+        take: filters.limit,
+      }),
+      this.prisma.merchantCategoryRule.count({ where }),
     ]);
     return { items, total };
   }

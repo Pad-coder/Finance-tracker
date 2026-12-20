@@ -7,6 +7,7 @@ import {
   type BankCode,
   type ConfidenceReason,
   type SmsFilterReason,
+  type SmsFinancialEventType,
 } from "@rupee-ledger/shared";
 import { ApiClientError } from "../api/client";
 import type { LocalEntitiesRepository } from "../db/repositories/entities.repo";
@@ -32,14 +33,20 @@ export type PastedSmsReviewOutcome =
   | {
       accepted: true;
       bankCode: BankCode;
+      bankName: string;
       amountPaise: string;
-      detectedKind: ConfirmableTransactionKind;
+      detectedKind: ConfirmableTransactionKind | "UNKNOWN";
+      eventType: SmsFinancialEventType;
+      cardProductName: string | null;
       merchant: string | null;
       accountLast4: string | null;
+      sourceAccountLast4: string | null;
+      destinationAccountLast4: string | null;
       referenceNumber: string | null;
       occurredAt: string;
       confidenceScore: number;
       needsReview: boolean;
+      reviewReason: string | null;
       warnings: string[];
       confidenceReasons: ConfidenceReason[];
       isCardInstrument: boolean;
@@ -74,6 +81,7 @@ const CONFIRMABLE_KINDS: ReadonlySet<string> = new Set([
   "REFUND",
   "CC_PAYMENT",
   "TRANSFER",
+  "UNKNOWN",
 ]);
 
 /**
@@ -85,6 +93,7 @@ export function parsePastedSmsForReview(input: {
   senderId?: string | null;
   occurredAt?: Date;
   sourceType?: "ANDROID_SMS" | "SHARE_TEXT";
+  requireDltSender?: boolean;
 }): PastedSmsReviewOutcome {
   const occurredAt = input.occurredAt ?? new Date();
   const normalizedSender = input.senderId?.trim() || null;
@@ -93,7 +102,7 @@ export function parsePastedSmsForReview(input: {
     body: input.body,
     senderId: normalizedSender,
     occurredAt,
-    requireDltSender: false,
+    requireDltSender: input.requireDltSender ?? false,
   });
 
   if (parsed.status === "IGNORED") {
@@ -115,11 +124,17 @@ export function parsePastedSmsForReview(input: {
     };
   }
 
-  const detectedKind = candidate.detectedKind as ConfirmableTransactionKind;
+  const detectedKind = candidate.detectedKind as ConfirmableTransactionKind | "UNKNOWN";
   const amountPaise = paiseToString(candidate.amountPaise);
   const warnings: string[] = [];
 
-  if (candidate.needsReview) {
+  if (candidate.eventType === "UNKNOWN" || detectedKind === "UNKNOWN") {
+    warnings.push(
+      candidate.reviewReason === "SOURCE_ACCOUNT_OWNERSHIP_UNKNOWN"
+        ? "Source account ownership is unknown — verify whether this is a transfer or income."
+        : "Transaction direction or classification is ambiguous — review & classify before confirming.",
+    );
+  } else if (candidate.needsReview) {
     warnings.push(
       "Low confidence score — verify amount, merchant, and category before confirming.",
     );
@@ -129,10 +144,12 @@ export function parsePastedSmsForReview(input: {
       "No UTR/reference number detected — duplicate detection will use fuzzy matching.",
     );
   }
-  if (!candidate.merchant) {
+  if (!candidate.merchant && candidate.eventType !== "ACCOUNT_TRANSFER") {
     warnings.push(
       "Merchant name could not be extracted — add a clear description when confirming.",
     );
+  } else if (candidate.isOpaqueMerchant && candidate.merchant) {
+    warnings.push("Opaque VPA handle detected — assign a category or description if helpful.");
   }
   if (!candidate.accountLast4) {
     warnings.push("Account/card last 4 digits not found — select the account manually on confirm.");
@@ -144,9 +161,25 @@ export function parsePastedSmsForReview(input: {
     sourceType: input.sourceType ?? "SHARE_TEXT",
     senderId: candidate.senderId,
     detectedKind,
+    eventType: candidate.eventType,
+    possibleEventTypes: candidate.possibleEventTypes,
     amountPaise,
     accountLast4: candidate.accountLast4,
+    sourceAccountLast4: candidate.sourceAccountLast4,
+    destinationAccountLast4: candidate.destinationAccountLast4,
+    ambiguousCardSuffixes: candidate.ambiguousCardSuffixes,
+    bankCode: candidate.bankCode,
+    bankName: candidate.bankName,
+    cardProductName: candidate.cardProductName,
     merchant: candidate.merchant,
+    normalizedMerchant: candidate.normalizedMerchant,
+    merchantKind: candidate.merchantKind,
+    isOpaqueMerchant: candidate.isOpaqueMerchant,
+    suggestedCategoryName: candidate.suggestedCategoryName,
+    suggestedCategoryReason: candidate.suggestedCategoryReason,
+    reviewReason: candidate.reviewReason,
+    needsReview: candidate.needsReview,
+    isCardInstrument: candidate.isCardInstrument,
     referenceNumber: candidate.referenceNumber,
     occurredAt: occurredAtIso,
     confidenceScore: candidate.confidenceScore,
@@ -155,14 +188,20 @@ export function parsePastedSmsForReview(input: {
   return {
     accepted: true,
     bankCode: candidate.bankCode,
+    bankName: candidate.bankName,
     amountPaise,
     detectedKind,
+    eventType: candidate.eventType,
+    cardProductName: candidate.cardProductName,
     merchant: candidate.merchant,
     accountLast4: candidate.accountLast4,
+    sourceAccountLast4: candidate.sourceAccountLast4,
+    destinationAccountLast4: candidate.destinationAccountLast4,
     referenceNumber: candidate.referenceNumber,
     occurredAt: occurredAtIso,
     confidenceScore: candidate.confidenceScore,
     needsReview: candidate.needsReview,
+    reviewReason: candidate.reviewReason,
     warnings,
     confidenceReasons: candidate.confidenceReasons,
     isCardInstrument: candidate.isCardInstrument,
@@ -453,18 +492,30 @@ export function formatIstDateTimeParts(isoStr: string): { dateYmd: string; timeH
 }
 
 export function getEffectiveCandidateView(c: ImportCandidateDto) {
+  const effectiveKind = c.editedKind ?? c.detectedKind ?? "EXPENSE";
   return {
-    kind: c.editedKind ?? c.detectedKind,
+    kind: effectiveKind,
+    isUnclassified: (c.editedKind ?? c.detectedKind) === null,
     amountPaise: c.editedAmountPaise ?? c.amountPaise,
     occurredAt: c.editedOccurredAt ?? c.occurredAt,
     description:
       c.editedDescription ??
       c.editedMerchant ??
       c.merchant ??
-      `Imported ${c.editedKind ?? c.detectedKind}`,
+      `Imported ${c.editedKind ?? c.detectedKind ?? c.detectedEventType ?? "Transaction"}`,
     merchant: c.editedMerchant ?? c.merchant,
     notes: c.editedNotes,
   };
+}
+
+function parseJsonArraySafe(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
 }
 
 export function mapCachedCandidateRowToDto(r: {
@@ -473,18 +524,33 @@ export function mapCachedCandidateRowToDto(r: {
   source_type: string;
   status: string;
   detected_kind: string;
+  detected_event_type?: string;
+  edited_event_type?: string | null;
+  possible_event_types_json?: string | null;
   amount_paise: string;
   account_last4: string | null;
+  source_account_last4?: string | null;
+  destination_account_last4?: string | null;
+  ambiguous_card_suffixes_json?: string | null;
+  bank_code?: string | null;
+  bank_name?: string | null;
+  card_product_name?: string | null;
   matched_bank_account_id: string | null;
   to_bank_account_id: string | null;
   matched_credit_card_id: string | null;
+  discovered_card_id?: string | null;
   suggested_category_id: string | null;
+  suggested_category_reason?: string | null;
   original_transaction_id: string | null;
   sender_id: string | null;
   merchant: string | null;
+  normalized_merchant?: string | null;
+  merchant_kind?: string | null;
+  is_opaque_merchant?: number;
   reference_number: string | null;
   occurred_at: string;
   confidence_score: number;
+  review_reason?: string | null;
   dedup_hash: string;
   suspected_duplicate_of_id: string | null;
   posted_entry_id: string | null;
@@ -506,19 +572,37 @@ export function mapCachedCandidateRowToDto(r: {
     batchId: r.batch_id,
     sourceType: r.source_type as ImportSourceType,
     status: r.status as ImportCandidateStatus,
-    detectedKind: r.detected_kind as ConfirmableTransactionKind,
+    detectedKind:
+      r.detected_kind === "UNKNOWN" || !r.detected_kind
+        ? null
+        : (r.detected_kind as ConfirmableTransactionKind),
+    detectedEventType: r.detected_event_type as ImportCandidateDto["detectedEventType"],
+    editedEventType: (r.edited_event_type ?? null) as ImportCandidateDto["editedEventType"],
+    possibleEventTypes: parseJsonArraySafe(r.possible_event_types_json),
     amountPaise: r.amount_paise,
     accountLast4: r.account_last4,
+    sourceAccountLast4: r.source_account_last4 ?? null,
+    destinationAccountLast4: r.destination_account_last4 ?? null,
+    ambiguousCardSuffixes: parseJsonArraySafe(r.ambiguous_card_suffixes_json),
+    bankCode: r.bank_code ?? null,
+    bankName: r.bank_name ?? null,
+    cardProductName: r.card_product_name ?? null,
     matchedBankAccountId: r.matched_bank_account_id,
     toBankAccountId: r.to_bank_account_id,
     matchedCreditCardId: r.matched_credit_card_id,
+    discoveredCardId: r.discovered_card_id ?? null,
     suggestedCategoryId: r.suggested_category_id,
+    suggestedCategoryReason: r.suggested_category_reason ?? null,
     originalTransactionId: r.original_transaction_id,
     senderId: r.sender_id,
     merchant: r.merchant,
+    normalizedMerchant: r.normalized_merchant ?? null,
+    merchantKind: r.merchant_kind ?? null,
+    isOpaqueMerchant: r.is_opaque_merchant === 1,
     referenceNumber: r.reference_number,
     occurredAt: r.occurred_at,
     confidenceScore: r.confidence_score,
+    reviewReason: r.review_reason ?? null,
     dedupHash: r.dedup_hash,
     suspectedDuplicateOfId: r.suspected_duplicate_of_id,
     postedEntryId: r.posted_entry_id,

@@ -76,8 +76,8 @@ describe("Phase 4.3: SQLite Foundation, Migrations, Tenant Isolation & BigInt Pr
 
     try {
       const first = await runSqliteMigrations(executor);
-      expect(first.appliedVersions).toEqual([1, 2]);
-      expect(first.currentVersion).toBe(2);
+      expect(first.appliedVersions).toEqual([1, 2, 3]);
+      expect(first.currentVersion).toBe(3);
 
       const modeRow = await executor.getFirstAsync<{ journal_mode: string }>(
         "PRAGMA journal_mode;",
@@ -89,7 +89,7 @@ describe("Phase 4.3: SQLite Foundation, Migrations, Tenant Isolation & BigInt Pr
       // Idempotent re-run applies nothing
       const second = await runSqliteMigrations(executor);
       expect(second.appliedVersions).toEqual([]);
-      expect(second.currentVersion).toBe(2);
+      expect(second.currentVersion).toBe(3);
 
       // Failed v99 migration MUST roll back cleanly with zero partial tables
       await expect(
@@ -113,7 +113,7 @@ describe("Phase 4.3: SQLite Foundation, Migrations, Tenant Isolation & BigInt Pr
       const versionAfterFail = await executor.getFirstAsync<{ maxVersion: number }>(
         "SELECT MAX(version) AS maxVersion FROM schema_migrations",
       );
-      expect(versionAfterFail?.maxVersion).toBe(2);
+      expect(versionAfterFail?.maxVersion).toBe(3);
     } finally {
       close();
     }

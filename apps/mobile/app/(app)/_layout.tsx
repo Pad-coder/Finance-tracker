@@ -1,9 +1,22 @@
+import { useQueryClient } from "@tanstack/react-query";
 import { Stack } from "expo-router";
+import { useCallback } from "react";
 import { useColorScheme } from "react-native";
+import { useAutoSmsIngestion } from "../../src/imports/native-sms";
+import { useAuthStore } from "../../src/store/useAuthStore";
 import { getTheme, typography } from "../../src/theme/tokens";
 
 export default function AppLayout() {
   const theme = getTheme(useColorScheme());
+  const queryClient = useQueryClient();
+  const userId = useAuthStore((s) => s.user?.id ?? null);
+
+  const handleNewSms = useCallback(() => {
+    void queryClient.invalidateQueries({ queryKey: ["imports-candidates"] });
+    void queryClient.invalidateQueries({ queryKey: ["imports-discovered-cards"] });
+  }, [queryClient]);
+
+  useAutoSmsIngestion(userId, handleNewSms);
 
   return (
     <Stack

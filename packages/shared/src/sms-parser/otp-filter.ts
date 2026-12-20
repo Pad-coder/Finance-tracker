@@ -1,6 +1,6 @@
 import type { SmsFilterReason } from "./types.js";
 
-const DLT_SENDER_REGEX = /^(?:[A-Z]{2}-[A-Z0-9]{4,9}|[A-Z]{4,9})$/i;
+const DLT_SENDER_REGEX = /^(?:[A-Z]{2}-[A-Z0-9]{3,9}|[A-Z]{3,9})$/i;
 
 const OTP_SECURITY_PATTERNS: readonly RegExp[] = [
   /\botp\b/i,

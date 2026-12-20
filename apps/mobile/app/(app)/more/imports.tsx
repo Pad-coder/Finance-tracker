@@ -1,16 +1,19 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  Alert,
   Pressable,
   RefreshControl,
   ScrollView,
   StyleSheet,
+  Switch,
   Text,
   useColorScheme,
   View,
 } from "react-native";
 import { ApiClientError } from "../../../src/api/client";
 import { AnimatedEntrance } from "../../../src/components/AnimatedEntrance";
+import { CreateCreditCardModal } from "../../../src/components/CreateCreditCardModal";
 import { EmptyState } from "../../../src/components/EmptyState";
 import {
   ErrorBanner,
@@ -28,10 +31,17 @@ import { CsvImportModal } from "../../../src/imports/CsvImportModal";
 import { EditImportCandidateModal } from "../../../src/imports/EditImportCandidateModal";
 import {
   importsApi,
+  type DiscoveredCardDto,
   type ImportCandidateDto,
   type ImportCandidateStatus,
   type ImportSourceType,
 } from "../../../src/imports/imports-api";
+import {
+  checkSmsPermissions,
+  isSideloadSmsSupported,
+  requestSmsPermissions,
+  scanRecentBankSms,
+} from "../../../src/imports/native-sms";
 import {
   getConfidenceBand,
   getEffectiveCandidateView,
@@ -95,7 +105,16 @@ export default function ImportsReviewScreen() {
   const [csvVisible, setCsvVisible] = useState(false);
   const [editingCandidate, setEditingCandidate] = useState<ImportCandidateDto | null>(null);
   const [linkingCandidate, setLinkingCandidate] = useState<ImportCandidateDto | null>(null);
+  const [approvingDiscoveredCard, setApprovingDiscoveredCard] = useState<DiscoveredCardDto | null>(
+    null,
+  );
   const [recentTransactions, setRecentTransactions] = useState<ExistingTransactionOption[]>([]);
+
+  const [autoSmsEnabled, setAutoSmsEnabled] = useState(false);
+  const [smsPermissionGranted, setSmsPermissionGranted] = useState(false);
+  const [scanningSms, setScanningSms] = useState(false);
+  const [purgingPending, setPurgingPending] = useState(false);
+  const sideloadSmsSupported = isSideloadSmsSupported();
 
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [busyCandidateId, setBusyCandidateId] = useState<string | null>(null);
@@ -210,17 +229,176 @@ export default function ImportsReviewScreen() {
     queryFn: () => importsApi.listBatches(1, 30),
   });
 
+  const discoveredCardsQuery = useQuery({
+    queryKey: ["imports-discovered-cards", userId],
+    queryFn: () => importsApi.listDiscoveredCards("PENDING"),
+    enabled: Boolean(userId),
+  });
+
+  useEffect(() => {
+    if (!userId || !sideloadSmsSupported) return;
+    let active = true;
+    void (async () => {
+      try {
+        const [engine, perms] = await Promise.all([getSyncEngine(), checkSmsPermissions()]);
+        const prefs = await engine.entitiesRepo.getSmsPreferences(userId);
+        if (!active) return;
+        setSmsPermissionGranted(perms.granted);
+        setAutoSmsEnabled(prefs?.enabled === 1 && perms.granted);
+      } catch {
+        // Non-fatal
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [userId, sideloadSmsSupported]);
+
   const invalidateImportsAndFinance = useCallback(async () => {
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: ["imports-candidates"] }),
       queryClient.invalidateQueries({ queryKey: ["imports-batches"] }),
+      queryClient.invalidateQueries({ queryKey: ["imports-discovered-cards"] }),
       queryClient.invalidateQueries({ queryKey: ["dashboard"] }),
+      queryClient.invalidateQueries({ queryKey: ["local"] }),
     ]);
-  }, [queryClient]);
+    if (userId) {
+      void runUserSync(userId).catch(() => {});
+    }
+  }, [queryClient, userId]);
+
+  const handleToggleAutoSms = async (nextValue: boolean) => {
+    if (!userId || !sideloadSmsSupported) return;
+    setActionError(null);
+    if (nextValue) {
+      Alert.alert(
+        "Enable On-Device Bank SMS Detection",
+        "RupeeLedger reads bank SMS locally on your phone to stage pending transactions for your approval. Raw SMS bodies are never uploaded or stored, and OTPs, promo, declined, and pending alerts are ignored.",
+        [
+          { text: "Cancel", style: "cancel" },
+          {
+            text: "Allow & Enable",
+            onPress: () => {
+              void (async () => {
+                try {
+                  const perms = await requestSmsPermissions();
+                  const engine = await getSyncEngine();
+                  if (!perms.granted) {
+                    await engine.entitiesRepo.setSmsPreferences(userId, {
+                      enabled: false,
+                      permissionStatus: "DENIED",
+                      nowIso: new Date().toISOString(),
+                    });
+                    setSmsPermissionGranted(false);
+                    setAutoSmsEnabled(false);
+                    setActionError(
+                      "SMS permissions denied. Manual Paste SMS and CSV import remain fully available.",
+                    );
+                    return;
+                  }
+                  await engine.entitiesRepo.setSmsPreferences(userId, {
+                    enabled: true,
+                    permissionStatus: "GRANTED",
+                    nowIso: new Date().toISOString(),
+                  });
+                  setSmsPermissionGranted(true);
+                  setAutoSmsEnabled(true);
+                  const scan = await scanRecentBankSms(userId, { hoursBack: 72 });
+                  setFeedback(
+                    `Auto SMS enabled. Scanned ${scan.scanned} recent SMS; staged ${scan.stagedCount} pending transaction(s).`,
+                  );
+                  await invalidateImportsAndFinance();
+                } catch (err) {
+                  setActionError(
+                    err instanceof Error ? err.message : "Failed to enable SMS permissions.",
+                  );
+                }
+              })();
+            },
+          },
+        ],
+      );
+      return;
+    }
+
+    const engine = await getSyncEngine();
+    await engine.entitiesRepo.setSmsPreferences(userId, {
+      enabled: false,
+      nowIso: new Date().toISOString(),
+    });
+    setAutoSmsEnabled(false);
+    setFeedback("Automatic SMS detection disabled.");
+  };
+
+  const handleScanRecentSms = async () => {
+    if (!userId || scanningSms) return;
+    setScanningSms(true);
+    setActionError(null);
+    setFeedback(null);
+    try {
+      const scan = await scanRecentBankSms(userId, { hoursBack: 168 });
+      setFeedback(
+        `Scanned ${scan.scanned} SMS: ${scan.stagedCount} staged for review, ${scan.duplicateCount} duplicate(s), ${scan.ignoredCount} OTP/non-txn ignored.`,
+      );
+      await invalidateImportsAndFinance();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "SMS scan failed.");
+    } finally {
+      setScanningSms(false);
+    }
+  };
+
+  const handlePurgePending = () => {
+    if (!userId || purgingPending) return;
+    Alert.alert(
+      "Clear Pending Imports",
+      "Delete all unposted pending, rejected, and duplicate candidates? Already posted ledger transactions are never deleted.",
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Clear Pending",
+          style: "destructive",
+          onPress: () => {
+            void (async () => {
+              setPurgingPending(true);
+              setActionError(null);
+              try {
+                const res = await importsApi.purgePending({});
+                const engine = await getSyncEngine();
+                await engine.entitiesRepo.purgeLocalUnpostedCandidates(userId);
+                setFeedback(`Cleared ${res.deletedCount} unposted import candidate(s).`);
+                await invalidateImportsAndFinance();
+              } catch (err) {
+                setActionError(
+                  err instanceof ApiClientError ? err.message : "Failed to clear pending imports.",
+                );
+              } finally {
+                setPurgingPending(false);
+              }
+            })();
+          },
+        },
+      ],
+    );
+  };
+
+  const handleIgnoreDiscoveredCard = async (cardId: string) => {
+    try {
+      await importsApi.ignoreDiscoveredCard(cardId);
+      setFeedback("Discovered card dismissed.");
+      await invalidateImportsAndFinance();
+    } catch (err) {
+      setActionError(err instanceof ApiClientError ? err.message : "Failed to dismiss card.");
+    }
+  };
 
   const handleRefresh = async () => {
     setActionError(null);
-    await Promise.all([candidatesQuery.refetch(), batchesQuery.refetch()]);
+    await Promise.all([
+      candidatesQuery.refetch(),
+      batchesQuery.refetch(),
+      discoveredCardsQuery.refetch(),
+    ]);
   };
 
   const toggleSelected = (id: string) => {
@@ -247,10 +425,38 @@ export default function ImportsReviewScreen() {
 
   const confirmSingle = async (candidate: ImportCandidateDto) => {
     const effective = getEffectiveCandidateView(candidate);
+    if (effective.isUnclassified) {
+      setEditingCandidate(candidate);
+      throw new ApiClientError({
+        status: 400,
+        code: "UNCLASSIFIED_CANDIDATE",
+        message:
+          "Unclassified transaction — please choose transaction type, account/card & category in Edit & Approve.",
+      });
+    }
     const key = getOrCreateConfirmKey(candidate.id);
+    const mappedEventType = (() => {
+      const ev = candidate.editedEventType;
+      if (ev === "ACCOUNT_TRANSFER") return "TRANSFER" as const;
+      if (ev === "CREDIT_CARD_REPAYMENT") return "CC_PAYMENT" as const;
+      if (
+        ev === "EXPENSE" ||
+        ev === "INCOME" ||
+        ev === "CREDIT_CARD_PURCHASE" ||
+        ev === "REFUND" ||
+        ev === "REVERSAL"
+      ) {
+        return ev;
+      }
+      if (effective.kind === "EXPENSE" && candidate.matchedCreditCardId) {
+        return "CREDIT_CARD_PURCHASE" as const;
+      }
+      return undefined;
+    })();
     await importsApi.confirmCandidate(
       candidate.id,
       {
+        eventType: mappedEventType,
         detectedKind: effective.kind,
         amountPaise: effective.amountPaise,
         occurredAt: effective.occurredAt,
@@ -395,7 +601,53 @@ export default function ImportsReviewScreen() {
       <StatusBanner />
 
       <AnimatedEntrance>
-        <SectionCard title="Tier 1 Import (No SMS Permission Required)">
+        <SectionCard title="Automatic Bank SMS Detection (Sideload APK)">
+          {sideloadSmsSupported ? (
+            <>
+              <View style={styles.headerRow}>
+                <View style={styles.flexOne}>
+                  <Text style={[styles.label, { color: theme.colors.text }]}>
+                    On-device bank SMS listener
+                  </Text>
+                  <Text style={[styles.caption, { color: theme.colors.textMuted }]}>
+                    {smsPermissionGranted
+                      ? "SMS permission granted. Detected alerts require approval before ledger posting."
+                      : "Enable to detect CUB, ICICI & HDFC alerts automatically. Raw SMS text never leaves your phone."}
+                  </Text>
+                </View>
+                <Switch
+                  value={autoSmsEnabled}
+                  onValueChange={(v) => void handleToggleAutoSms(v)}
+                  accessibilityLabel="Toggle Automatic Bank SMS Detection"
+                />
+              </View>
+              {autoSmsEnabled && smsPermissionGranted ? (
+                <PrimaryButton
+                  title={scanningSms ? "Scanning Inbox…" : "Scan Recent Bank SMS"}
+                  icon="refresh"
+                  onPress={() => void handleScanRecentSms()}
+                  loading={scanningSms}
+                  theme={theme}
+                  variant="secondary"
+                  compact
+                />
+              ) : null}
+            </>
+          ) : (
+            <Text style={[styles.caption, { color: theme.colors.textMuted }]}>
+              Automatic RECEIVE_SMS / READ_SMS detection is disabled in this Play Store / web
+              runtime variant. Use Paste SMS or CSV Import below.
+            </Text>
+          )}
+        </SectionCard>
+      </AnimatedEntrance>
+
+      <AnimatedEntrance delayMs={30}>
+        <SectionCard
+          title="Manual Import & Queue Cleanup"
+          actionLabel={purgingPending ? "Clearing…" : "Clear Pending"}
+          onActionPress={handlePurgePending}
+        >
           <Text style={[styles.caption, { color: theme.colors.textMuted }]}>
             Paste or share bank alert text, or import a bank/card CSV statement (max 2 MB). Nothing
             posts until you confirm it.
@@ -427,6 +679,55 @@ export default function ImportsReviewScreen() {
           </View>
         </SectionCard>
       </AnimatedEntrance>
+
+      {(discoveredCardsQuery.data ?? []).length > 0 ? (
+        <AnimatedEntrance delayMs={45}>
+          <SectionCard title={`Discovered Credit Cards (${discoveredCardsQuery.data!.length})`}>
+            {discoveredCardsQuery.data!.map((dc) => (
+              <View key={dc.id} style={styles.discoveredRow}>
+                <View style={styles.flexOne}>
+                  <Text style={[styles.label, { color: theme.colors.text }]}>
+                    {dc.issuerBank} {dc.cardProductName ?? "Credit Card"} (•••• {dc.last4})
+                  </Text>
+                  <Text style={[styles.caption, { color: theme.colors.textMuted }]}>
+                    Seen {dc.detectionCount} time(s) · Approve to track limits & statements
+                  </Text>
+                </View>
+                <View style={styles.discoveredActions}>
+                  <Pressable
+                    onPress={() => setApprovingDiscoveredCard(dc)}
+                    style={[
+                      styles.smallBtn,
+                      {
+                        borderColor: theme.colors.primary,
+                        backgroundColor: theme.colors.primary,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={{
+                        color: theme.colors.primaryText,
+                        ...typography.caption,
+                        fontWeight: "600",
+                      }}
+                    >
+                      Add Card
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    onPress={() => void handleIgnoreDiscoveredCard(dc.id)}
+                    style={[styles.smallBtn, { borderColor: theme.colors.border }]}
+                  >
+                    <Text style={{ color: theme.colors.textMuted, ...typography.caption }}>
+                      Ignore
+                    </Text>
+                  </Pressable>
+                </View>
+              </View>
+            ))}
+          </SectionCard>
+        </AnimatedEntrance>
+      ) : null}
 
       {feedback ? <SuccessBanner message={feedback} theme={theme} /> : null}
       {actionError ? <ErrorBanner message={actionError} theme={theme} /> : null}
@@ -624,20 +925,39 @@ export default function ImportsReviewScreen() {
                     label={`${candidate.confidenceScore}% (${band})`}
                     tone={band === "HIGH" ? "success" : "warning"}
                   />
+                  {candidate.bankName ? (
+                    <StatusPill label={candidate.bankName} tone="neutral" />
+                  ) : null}
+                  {candidate.cardProductName ? (
+                    <StatusPill label={candidate.cardProductName} tone="gold" />
+                  ) : null}
                   {candidate.userCorrected ? <StatusPill label="Edited" tone="gold" /> : null}
                   {candidate.pendingSyncAction ? (
                     <StatusPill label={`Queued (${candidate.pendingSyncAction})`} tone="warning" />
                   ) : null}
-                  {candidate.accountLast4 ? (
+                  {candidate.sourceAccountLast4 && candidate.destinationAccountLast4 ? (
+                    <Text style={[styles.caption, { color: theme.colors.textMuted }]}>
+                      ••{candidate.sourceAccountLast4} → ••{candidate.destinationAccountLast4}
+                    </Text>
+                  ) : candidate.accountLast4 ? (
                     <Text style={[styles.caption, { color: theme.colors.textMuted }]}>
                       •••• {candidate.accountLast4}
                     </Text>
                   ) : null}
                 </View>
 
+                {candidate.reviewReason === "SOURCE_ACCOUNT_OWNERSHIP_UNKNOWN" ? (
+                  <Text style={[styles.caption, { color: theme.colors.warning }]}>
+                    Source account ••{candidate.sourceAccountLast4} ownership unknown — tap Edit &
+                    Approve to choose Transfer or Income.
+                  </Text>
+                ) : null}
+
                 {candidate.userCorrected ? (
                   <Text style={[styles.caption, { color: theme.colors.textMuted }]}>
-                    Original parser: {candidate.detectedKind} · {candidate.occurredAt.slice(0, 10)}
+                    Original parser:{" "}
+                    {candidate.detectedEventType ?? candidate.detectedKind ?? "UNKNOWN"} ·{" "}
+                    {candidate.occurredAt.slice(0, 10)}
                     {candidate.merchant ? ` · ${candidate.merchant}` : ""}
                   </Text>
                 ) : null}
@@ -835,6 +1155,16 @@ export default function ImportsReviewScreen() {
           void invalidateImportsAndFinance();
         }}
       />
+
+      <CreateCreditCardModal
+        visible={approvingDiscoveredCard !== null}
+        discoveredCard={approvingDiscoveredCard}
+        onClose={() => setApprovingDiscoveredCard(null)}
+        onSaved={() => {
+          setFeedback("Discovered card added and linked to matching pending imports.");
+          void invalidateImportsAndFinance();
+        }}
+      />
     </ScrollView>
   );
 }
@@ -878,4 +1208,14 @@ const styles = StyleSheet.create({
   label: { ...typography.label },
   amount: { ...typography.subheading },
   caption: { ...typography.caption },
+  discoveredRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.sm,
+    paddingVertical: spacing.xs,
+  },
+  discoveredActions: {
+    flexDirection: "row",
+    gap: spacing.xs,
+  },
 });

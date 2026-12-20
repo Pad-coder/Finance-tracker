@@ -1,9 +1,18 @@
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
-import { RefreshControl, ScrollView, StyleSheet, Text, useColorScheme, View } from "react-native";
+import {
+  Pressable,
+  RefreshControl,
+  ScrollView,
+  StyleSheet,
+  Text,
+  useColorScheme,
+  View,
+} from "react-native";
 import { AnimatedEntrance } from "../../../src/components/AnimatedEntrance";
 import { AppIcon } from "../../../src/components/AppIcon";
 import { CreateAccountModal } from "../../../src/components/CreateAccountModal";
+import { CreateCreditCardModal } from "../../../src/components/CreateCreditCardModal";
 import { EmptyState } from "../../../src/components/EmptyState";
 import { PrimaryButton } from "../../../src/components/FormPrimitives";
 import { MoneyText } from "../../../src/components/MoneyText";
@@ -28,7 +37,10 @@ export default function AccountsScreen() {
   const userId = useAuthStore((s) => s.user?.id ?? "");
   const isSyncing = useUiStore((s) => s.isSyncing);
   const privacyMask = useUiStore((s) => s.privacyMaskEnabled);
+  const queryClient = useQueryClient();
   const [createAccountOpen, setCreateAccountOpen] = useState(false);
+  const [cardModalOpen, setCardModalOpen] = useState(false);
+  const [editingCard, setEditingCard] = useState<(typeof cards)[number] | null>(null);
 
   const accountsQuery = useQuery({
     queryKey: ["local", "accounts", userId],
@@ -126,12 +138,30 @@ export default function AccountsScreen() {
       </AnimatedEntrance>
 
       <AnimatedEntrance delayMs={50}>
-        <SectionCard title={`Credit Cards (${cards.length})`}>
+        <SectionCard
+          title={`Credit Cards (${cards.length})`}
+          actionLabel="+ Add"
+          onActionPress={() => {
+            setEditingCard(null);
+            setCardModalOpen(true);
+          }}
+        >
           {cards.length === 0 ? (
             <EmptyState
               icon="creditCard"
               title="No credit cards linked"
-              description="Credit cards added on your workspace will render here with live utilization & due dates."
+              description="Add your credit cards (or approve cards discovered from SMS) to track limits, cycles, and utilization."
+              actions={
+                <PrimaryButton
+                  title="Add Credit Card"
+                  icon="plus"
+                  onPress={() => {
+                    setEditingCard(null);
+                    setCardModalOpen(true);
+                  }}
+                  theme={theme}
+                />
+              }
             />
           ) : (
             <View style={styles.cardsStack}>
@@ -143,21 +173,31 @@ export default function AccountsScreen() {
                   limit > 0n ? Math.min(100, Math.max(0, Number((out * 100n) / limit))) : 0;
 
                 return (
-                  <View
+                  <Pressable
                     key={card.id}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Edit ${card.card_name}`}
+                    onPress={() => {
+                      setEditingCard(card);
+                      setCardModalOpen(true);
+                    }}
                     style={[
                       styles.virtualCard,
                       theme.shadows.md,
                       {
                         backgroundColor: theme.colors.heroBg,
-                        borderColor: "rgba(223,191,109,0.28)",
+                        borderColor: "rgba(198,166,107,0.34)",
                       },
                     ]}
                   >
                     <View style={styles.vcTopRow}>
                       <View>
                         <Text style={styles.vcIssuer}>{card.issuer_bank.toUpperCase()}</Text>
-                        <Text style={styles.vcName}>{card.card_name}</Text>
+                        <Text style={styles.vcName}>
+                          {card.display_name
+                            ? `${card.display_name} (${card.card_name})`
+                            : card.card_name}
+                        </Text>
                       </View>
                       <AppIcon name="creditCard" size={22} color={palette.champagneGoldLight} />
                     </View>
@@ -193,9 +233,9 @@ export default function AccountsScreen() {
                       </View>
                     </View>
                     <Text style={styles.vcCycle}>
-                      Cycle day {card.statement_cycle_day} · {card.network}
+                      Cycle day {card.statement_cycle_day} · {card.network} · Tap to edit
                     </Text>
-                  </View>
+                  </Pressable>
                 );
               })}
             </View>
@@ -276,6 +316,20 @@ export default function AccountsScreen() {
         onClose={() => setCreateAccountOpen(false)}
         onCreated={() => {
           void accountsQuery.refetch();
+          void queryClient.invalidateQueries({ queryKey: ["local", "accounts", userId] });
+        }}
+      />
+
+      <CreateCreditCardModal
+        visible={cardModalOpen}
+        editingCard={editingCard}
+        onClose={() => {
+          setCardModalOpen(false);
+          setEditingCard(null);
+        }}
+        onSaved={() => {
+          void cardsQuery.refetch();
+          void queryClient.invalidateQueries({ queryKey: ["local", "creditCards", userId] });
         }}
       />
     </ScrollView>

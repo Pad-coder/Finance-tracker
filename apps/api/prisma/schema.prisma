@@ -172,6 +172,24 @@ enum ImportCandidateStatus {
   REJECTED
 }
 
+enum ImportEventType {
+  EXPENSE
+  INCOME
+  ACCOUNT_TRANSFER
+  CREDIT_CARD_PURCHASE
+  CREDIT_CARD_REPAYMENT
+  REFUND
+  REVERSAL
+  UNKNOWN
+}
+
+enum DiscoveredCardStatus {
+  PENDING
+  APPROVED
+  IGNORED
+  MERGED
+}
+
 // ==========================================
 // 1. IDENTITY & SESSIONS
 // ==========================================
@@ -210,9 +228,11 @@ model User {
   subscriptionPayments   SubscriptionPayment[]
   reminders              Reminder[]
   reminderDeviceCursors  ReminderDeviceCursor[]
-  netWorthSnapshots      NetWorthSnapshot[]
-  importBatches          ImportBatch[]
-  importCandidates       ImportCandidate[]
+  netWorthSnapshots       NetWorthSnapshot[]
+  importBatches           ImportBatch[]
+  importCandidates        ImportCandidate[]
+  discoveredCardCandidates DiscoveredCardCandidate[]
+  merchantCategoryRules   MerchantCategoryRule[]
 }
 
 model Session {
@@ -447,9 +467,10 @@ model Category {
 
   user          User           @relation(fields: [userId], references: [id], onDelete: Restrict)
   ledgerAccount LedgerAccount  @relation(fields: [userId, ledgerAccountId], references: [userId, id], onDelete: Restrict)
-  budgets          Budget[]
-  subscriptions    Subscription[]
-  importCandidates ImportCandidate[]
+  budgets               Budget[]
+  subscriptions         Subscription[]
+  importCandidates      ImportCandidate[]
+  merchantCategoryRules MerchantCategoryRule[]
 
   @@unique([userId, id])
   @@unique([userId, ledgerAccountId])
@@ -510,6 +531,7 @@ model CreditCard {
   ledgerAccountId   String      @unique @db.Uuid
   issuerBank        String      @db.VarChar(100)
   cardName          String      @db.VarChar(100)
+  displayName       String?     @db.VarChar(100)
   last4             String      @db.VarChar(4)
   network           CardNetwork @default(VISA)
   currency          String      @default("INR") @db.VarChar(3)
@@ -531,6 +553,7 @@ model CreditCard {
   emiInstallmentPayments EmiInstallmentPayment[]
   subscriptions          Subscription[]
   importCandidates       ImportCandidate[]
+  discoveredCards        DiscoveredCardCandidate[]
 
   @@unique([userId, id])
   @@unique([userId, ledgerAccountId])
@@ -924,48 +947,65 @@ model ImportBatch {
 }
 
 model ImportCandidate {
-  id                     String                @id @default(uuid()) @db.Uuid
-  userId                 String                @db.Uuid
-  batchId                String                @db.Uuid
-  sourceType             ImportSourceType
-  status                 ImportCandidateStatus @default(PENDING)
-  detectedKind           TransactionKind
-  amountPaise            BigInt
-  accountLast4           String?               @db.VarChar(4)
-  matchedBankAccountId   String?               @db.Uuid
-  toBankAccountId        String?               @db.Uuid
-  matchedCreditCardId    String?               @db.Uuid
-  suggestedCategoryId    String?               @db.Uuid
-  originalTransactionId  String?               @db.Uuid
-  senderId               String?               @db.VarChar(32)
-  merchant               String?               @db.VarChar(120)
-  referenceNumber        String?               @db.VarChar(64)
-  occurredAt             DateTime              @db.Timestamptz(3)
-  confidenceScore        Int
-  dedupHash              String                @db.VarChar(64)
-  suspectedDuplicateOfId String?               @db.Uuid
-  postedEntryId          String?               @unique @db.Uuid
-  editedKind             TransactionKind?
-  editedAmountPaise      BigInt?
-  editedOccurredAt       DateTime?             @db.Timestamptz(3)
-  editedDescription      String?               @db.VarChar(255)
-  editedMerchant         String?               @db.VarChar(120)
-  editedNotes            String?               @db.Text
-  userCorrected          Boolean               @default(false)
-  editedAt               DateTime?             @db.Timestamptz(3)
-  rawError               String?               @db.VarChar(255)
-  createdAt              DateTime              @default(now()) @db.Timestamptz(3)
-  updatedAt              DateTime              @updatedAt @db.Timestamptz(3)
+  id                      String                @id @default(uuid()) @db.Uuid
+  userId                  String                @db.Uuid
+  batchId                 String                @db.Uuid
+  sourceType              ImportSourceType
+  status                  ImportCandidateStatus @default(PENDING)
+  detectedKind            TransactionKind?
+  detectedEventType       ImportEventType       @default(EXPENSE)
+  editedEventType         ImportEventType?
+  possibleEventTypesJson  Json?
+  amountPaise             BigInt
+  accountLast4            String?               @db.VarChar(4)
+  sourceAccountLast4      String?               @db.VarChar(4)
+  destinationAccountLast4 String?               @db.VarChar(4)
+  ambiguousCardSuffixesJson Json?
+  bankCode                String?               @db.VarChar(24)
+  bankName                String?               @db.VarChar(100)
+  cardProductName         String?               @db.VarChar(100)
+  matchedBankAccountId    String?               @db.Uuid
+  toBankAccountId         String?               @db.Uuid
+  matchedCreditCardId     String?               @db.Uuid
+  discoveredCardId        String?               @db.Uuid
+  suggestedCategoryId     String?               @db.Uuid
+  suggestedCategoryReason String?               @db.VarChar(160)
+  originalTransactionId   String?               @db.Uuid
+  senderId                String?               @db.VarChar(32)
+  merchant                String?               @db.VarChar(120)
+  normalizedMerchant      String?               @db.VarChar(160)
+  merchantKind            String?               @db.VarChar(24)
+  isOpaqueMerchant        Boolean               @default(false)
+  referenceNumber         String?               @db.VarChar(64)
+  occurredAt              DateTime              @db.Timestamptz(3)
+  confidenceScore         Int
+  reviewReason            String?               @db.VarChar(64)
+  dedupHash               String                @db.VarChar(64)
+  suspectedDuplicateOfId  String?               @db.Uuid
+  postedEntryId           String?               @unique @db.Uuid
+  editedKind              TransactionKind?
+  editedAmountPaise       BigInt?
+  editedOccurredAt        DateTime?             @db.Timestamptz(3)
+  editedDescription       String?               @db.VarChar(255)
+  editedMerchant          String?               @db.VarChar(120)
+  editedNotes             String?               @db.Text
+  userCorrected           Boolean               @default(false)
+  editedAt                DateTime?             @db.Timestamptz(3)
+  rawError                String?               @db.VarChar(255)
+  createdAt               DateTime              @default(now()) @db.Timestamptz(3)
+  updatedAt               DateTime              @updatedAt @db.Timestamptz(3)
 
-  user                User          @relation(fields: [userId], references: [id], onDelete: Restrict)
-  batch               ImportBatch   @relation(fields: [userId, batchId], references: [userId, id], onDelete: Restrict)
-  matchedBankAccount  BankAccount?  @relation("CandidateBankAccount", fields: [userId, matchedBankAccountId], references: [userId, id], onDelete: Restrict)
-  toBankAccount       BankAccount?  @relation("CandidateToBankAccount", fields: [userId, toBankAccountId], references: [userId, id], onDelete: Restrict)
-  matchedCreditCard   CreditCard?   @relation(fields: [userId, matchedCreditCardId], references: [userId, id], onDelete: Restrict)
-  suggestedCategory   Category?     @relation(fields: [userId, suggestedCategoryId], references: [userId, id], onDelete: Restrict)
-  originalTransaction JournalEntry? @relation("CandidateOriginalEntry", fields: [userId, originalTransactionId], references: [userId, id], onDelete: Restrict)
-  suspectedDuplicate  JournalEntry? @relation("CandidateSuspectedDup", fields: [userId, suspectedDuplicateOfId], references: [userId, id], onDelete: Restrict)
-  postedEntry         JournalEntry? @relation("CandidatePostedEntry", fields: [userId, postedEntryId], references: [userId, id], onDelete: Restrict)
+  user                  User                     @relation(fields: [userId], references: [id], onDelete: Restrict)
+  batch                 ImportBatch              @relation(fields: [userId, batchId], references: [userId, id], onDelete: Restrict)
+  matchedBankAccount    BankAccount?             @relation("CandidateBankAccount", fields: [userId, matchedBankAccountId], references: [userId, id], onDelete: Restrict)
+  toBankAccount         BankAccount?             @relation("CandidateToBankAccount", fields: [userId, toBankAccountId], references: [userId, id], onDelete: Restrict)
+  matchedCreditCard     CreditCard?              @relation(fields: [userId, matchedCreditCardId], references: [userId, id], onDelete: Restrict)
+  discoveredCard        DiscoveredCardCandidate? @relation("CandidateDiscoveredCard", fields: [userId, discoveredCardId], references: [userId, id], onDelete: Restrict)
+  discoveredCardSources DiscoveredCardCandidate[] @relation("DiscoveredCardSourceCandidate")
+  suggestedCategory     Category?                @relation(fields: [userId, suggestedCategoryId], references: [userId, id], onDelete: Restrict)
+  originalTransaction   JournalEntry?            @relation("CandidateOriginalEntry", fields: [userId, originalTransactionId], references: [userId, id], onDelete: Restrict)
+  suspectedDuplicate    JournalEntry?            @relation("CandidateSuspectedDup", fields: [userId, suspectedDuplicateOfId], references: [userId, id], onDelete: Restrict)
+  postedEntry           JournalEntry?            @relation("CandidatePostedEntry", fields: [userId, postedEntryId], references: [userId, id], onDelete: Restrict)
 
   @@unique([userId, id])
   @@unique([userId, dedupHash])
@@ -973,4 +1013,53 @@ model ImportCandidate {
   @@index([userId, status, occurredAt(sort: Desc)])
   @@index([userId, referenceNumber])
   @@index([userId, batchId])
+}
+
+model DiscoveredCardCandidate {
+  id                  String               @id @default(uuid()) @db.Uuid
+  userId              String               @db.Uuid
+  bankCode            String?              @db.VarChar(24)
+  issuerBank          String               @db.VarChar(100)
+  cardProductName     String?              @db.VarChar(100)
+  productKey          String               @default("") @db.VarChar(100)
+  last4               String               @db.VarChar(4)
+  status              DiscoveredCardStatus @default(PENDING)
+  matchedCreditCardId String?              @db.Uuid
+  sourceCandidateId   String?              @db.Uuid
+  sampleSenderId      String?              @db.VarChar(32)
+  detectionCount      Int                  @default(1)
+  firstSeenAt         DateTime             @default(now()) @db.Timestamptz(3)
+  lastSeenAt          DateTime             @default(now()) @db.Timestamptz(3)
+  createdAt           DateTime             @default(now()) @db.Timestamptz(3)
+  updatedAt           DateTime             @updatedAt @db.Timestamptz(3)
+
+  user              User              @relation(fields: [userId], references: [id], onDelete: Restrict)
+  matchedCreditCard CreditCard?       @relation(fields: [userId, matchedCreditCardId], references: [userId, id], onDelete: Restrict)
+  sourceCandidate   ImportCandidate?  @relation("DiscoveredCardSourceCandidate", fields: [userId, sourceCandidateId], references: [userId, id], onDelete: Restrict)
+  linkedCandidates  ImportCandidate[] @relation("CandidateDiscoveredCard")
+
+  @@unique([userId, id])
+  @@unique([userId, issuerBank, productKey, last4])
+  @@index([userId, status, lastSeenAt(sort: Desc)])
+}
+
+model MerchantCategoryRule {
+  id                      String       @id @default(uuid()) @db.Uuid
+  userId                  String       @db.Uuid
+  normalizedMerchant      String       @db.VarChar(160)
+  categoryKind            CategoryKind
+  categoryId              String       @db.Uuid
+  originalMerchantExample String?      @db.VarChar(120)
+  matchCount              Int          @default(1)
+  isActive                Boolean      @default(true)
+  lastUsedAt              DateTime?    @db.Timestamptz(3)
+  createdAt               DateTime     @default(now()) @db.Timestamptz(3)
+  updatedAt               DateTime     @updatedAt @db.Timestamptz(3)
+
+  user     User     @relation(fields: [userId], references: [id], onDelete: Restrict)
+  category Category @relation(fields: [userId, categoryId], references: [userId, id], onDelete: Restrict)
+
+  @@unique([userId, id])
+  @@unique([userId, normalizedMerchant, categoryKind])
+  @@index([userId, isActive, categoryKind])
 }

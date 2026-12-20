@@ -148,14 +148,15 @@ export class LocalEntitiesRepository {
   async upsertCreditCard(userId: string, r: Record<string, unknown>): Promise<void> {
     await this.db.runAsync(
       `INSERT INTO cached_credit_cards (
-        user_id, id, ledger_account_id, issuer_bank, card_name, last4, network,
+        user_id, id, ledger_account_id, issuer_bank, card_name, display_name, last4, network,
         currency, color_hex, credit_limit_paise, outstanding_paise, statement_cycle_day,
         grace_period_days, min_due_percent_bps, min_due_floor_paise, opening_date,
         is_archived, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(user_id, id) DO UPDATE SET
         issuer_bank = excluded.issuer_bank,
         card_name = excluded.card_name,
+        display_name = excluded.display_name,
         last4 = excluded.last4,
         network = excluded.network,
         color_hex = excluded.color_hex,
@@ -173,6 +174,7 @@ export class LocalEntitiesRepository {
         toStr(r.ledgerAccountId),
         toStr(r.issuerBank),
         toStr(r.cardName),
+        toOptStr(r.displayName),
         toStr(r.last4),
         toStr(r.network),
         toStr(r.currency, "INR"),
@@ -494,17 +496,20 @@ export class LocalEntitiesRepository {
       id: string;
       issuer_bank: string;
       card_name: string;
+      display_name: string | null;
       last4: string;
       network: string;
       credit_limit_paise: string;
       outstanding_paise: string;
       statement_cycle_day: number;
       grace_period_days: number;
+      min_due_percent_bps: number;
+      min_due_floor_paise: string;
       is_archived: number;
     }>(
       includeArchived
-        ? "SELECT id, issuer_bank, card_name, last4, network, credit_limit_paise, outstanding_paise, statement_cycle_day, grace_period_days, is_archived FROM cached_credit_cards WHERE user_id = ? ORDER BY card_name ASC"
-        : "SELECT id, issuer_bank, card_name, last4, network, credit_limit_paise, outstanding_paise, statement_cycle_day, grace_period_days, is_archived FROM cached_credit_cards WHERE user_id = ? AND is_archived = 0 ORDER BY card_name ASC",
+        ? "SELECT id, issuer_bank, card_name, display_name, last4, network, credit_limit_paise, outstanding_paise, statement_cycle_day, grace_period_days, min_due_percent_bps, min_due_floor_paise, is_archived FROM cached_credit_cards WHERE user_id = ? ORDER BY card_name ASC"
+        : "SELECT id, issuer_bank, card_name, display_name, last4, network, credit_limit_paise, outstanding_paise, statement_cycle_day, grace_period_days, min_due_percent_bps, min_due_floor_paise, is_archived FROM cached_credit_cards WHERE user_id = ? AND is_archived = 0 ORDER BY card_name ASC",
       [userId],
     );
   }
@@ -608,20 +613,29 @@ export class LocalEntitiesRepository {
 
       await this.db.runAsync(
         `INSERT INTO cached_import_candidates (
-          user_id, id, batch_id, source_type, status, detected_kind, amount_paise,
-          account_last4, matched_bank_account_id, to_bank_account_id, matched_credit_card_id,
-          suggested_category_id, original_transaction_id, sender_id, merchant, reference_number,
-          occurred_at, confidence_score, dedup_hash, suspected_duplicate_of_id, posted_entry_id,
-          edited_kind, edited_amount_paise, edited_occurred_at, edited_description,
-          edited_merchant, edited_notes, user_corrected, edited_at, raw_error,
-          pending_sync_action, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+          user_id, id, batch_id, source_type, status, detected_kind,
+          detected_event_type, edited_event_type, possible_event_types_json,
+          amount_paise, account_last4, source_account_last4, destination_account_last4,
+          ambiguous_card_suffixes_json, bank_code, bank_name, card_product_name,
+          matched_bank_account_id, to_bank_account_id, matched_credit_card_id, discovered_card_id,
+          suggested_category_id, suggested_category_reason, original_transaction_id,
+          sender_id, merchant, normalized_merchant, merchant_kind, is_opaque_merchant,
+          reference_number, occurred_at, confidence_score, review_reason, dedup_hash,
+          suspected_duplicate_of_id, posted_entry_id, edited_kind, edited_amount_paise,
+          edited_occurred_at, edited_description, edited_merchant, edited_notes,
+          user_corrected, edited_at, raw_error, pending_sync_action, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
         ON CONFLICT(user_id, id) DO UPDATE SET
           status = excluded.status,
+          detected_event_type = excluded.detected_event_type,
+          edited_event_type = excluded.edited_event_type,
+          possible_event_types_json = excluded.possible_event_types_json,
           matched_bank_account_id = excluded.matched_bank_account_id,
           to_bank_account_id = excluded.to_bank_account_id,
           matched_credit_card_id = excluded.matched_credit_card_id,
+          discovered_card_id = excluded.discovered_card_id,
           suggested_category_id = excluded.suggested_category_id,
+          suggested_category_reason = excluded.suggested_category_reason,
           original_transaction_id = excluded.original_transaction_id,
           suspected_duplicate_of_id = excluded.suspected_duplicate_of_id,
           posted_entry_id = excluded.posted_entry_id,
@@ -641,19 +655,34 @@ export class LocalEntitiesRepository {
           toStr(r.batchId),
           toStr(r.sourceType),
           toStr(r.status),
-          toStr(r.detectedKind),
+          toStr(r.detectedKind, "UNKNOWN"),
+          toStr(r.detectedEventType, toStr(r.detectedKind, "UNKNOWN")),
+          toOptStr(r.editedEventType),
+          Array.isArray(r.possibleEventTypes) ? JSON.stringify(r.possibleEventTypes) : null,
           toStr(r.amountPaise, "0"),
           toOptStr(r.accountLast4),
+          toOptStr(r.sourceAccountLast4),
+          toOptStr(r.destinationAccountLast4),
+          Array.isArray(r.ambiguousCardSuffixes) ? JSON.stringify(r.ambiguousCardSuffixes) : null,
+          toOptStr(r.bankCode),
+          toOptStr(r.bankName),
+          toOptStr(r.cardProductName),
           toOptStr(r.matchedBankAccountId),
           toOptStr(r.toBankAccountId),
           toOptStr(r.matchedCreditCardId),
+          toOptStr(r.discoveredCardId),
           toOptStr(r.suggestedCategoryId),
+          toOptStr(r.suggestedCategoryReason),
           toOptStr(r.originalTransactionId),
           toOptStr(r.senderId),
           toOptStr(r.merchant),
+          toOptStr(r.normalizedMerchant),
+          toOptStr(r.merchantKind),
+          toBoolInt(r.isOpaqueMerchant),
           toOptStr(r.referenceNumber),
           toStr(r.occurredAt),
           toInt(r.confidenceScore),
+          toOptStr(r.reviewReason),
           toStr(r.dedupHash),
           toOptStr(r.suspectedDuplicateOfId),
           toOptStr(r.postedEntryId),
@@ -690,18 +719,33 @@ export class LocalEntitiesRepository {
       source_type: string;
       status: string;
       detected_kind: string;
+      detected_event_type: string;
+      edited_event_type: string | null;
+      possible_event_types_json: string | null;
       amount_paise: string;
       account_last4: string | null;
+      source_account_last4: string | null;
+      destination_account_last4: string | null;
+      ambiguous_card_suffixes_json: string | null;
+      bank_code: string | null;
+      bank_name: string | null;
+      card_product_name: string | null;
       matched_bank_account_id: string | null;
       to_bank_account_id: string | null;
       matched_credit_card_id: string | null;
+      discovered_card_id: string | null;
       suggested_category_id: string | null;
+      suggested_category_reason: string | null;
       original_transaction_id: string | null;
       sender_id: string | null;
       merchant: string | null;
+      normalized_merchant: string | null;
+      merchant_kind: string | null;
+      is_opaque_merchant: number;
       reference_number: string | null;
       occurred_at: string;
       confidence_score: number;
+      review_reason: string | null;
       dedup_hash: string;
       suspected_duplicate_of_id: string | null;
       posted_entry_id: string | null;
@@ -720,6 +764,127 @@ export class LocalEntitiesRepository {
     }>(
       `SELECT * FROM cached_import_candidates WHERE ${clauses.join(" AND ")} ORDER BY occurred_at DESC, created_at DESC`,
       params,
+    );
+  }
+
+  async purgeLocalUnpostedCandidates(userId: string): Promise<void> {
+    await this.db.runAsync(
+      `DELETE FROM cached_import_candidates
+       WHERE user_id = ?
+         AND status NOT IN ('POSTED', 'MERGED')
+         AND pending_sync_action IS NULL`,
+      [userId],
+    );
+  }
+
+  async upsertDiscoveredCards(
+    userId: string,
+    items: ReadonlyArray<Record<string, unknown>>,
+  ): Promise<void> {
+    for (const r of items) {
+      const id = toStr(r.id);
+      if (!id) continue;
+      await this.db.runAsync(
+        `INSERT INTO cached_discovered_cards (
+          user_id, id, bank_code, issuer_bank, card_product_name, last4, status,
+          matched_credit_card_id, source_candidate_id, sample_sender_id, detection_count,
+          first_seen_at, last_seen_at, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(user_id, id) DO UPDATE SET
+          status = excluded.status,
+          matched_credit_card_id = excluded.matched_credit_card_id,
+          detection_count = excluded.detection_count,
+          last_seen_at = excluded.last_seen_at,
+          updated_at = excluded.updated_at`,
+        [
+          userId,
+          id,
+          toOptStr(r.bankCode),
+          toStr(r.issuerBank),
+          toOptStr(r.cardProductName),
+          toStr(r.last4),
+          toStr(r.status),
+          toOptStr(r.matchedCreditCardId),
+          toOptStr(r.sourceCandidateId),
+          toOptStr(r.sampleSenderId),
+          toInt(r.detectionCount, 1),
+          toStr(r.firstSeenAt),
+          toStr(r.lastSeenAt),
+          toStr(r.createdAt),
+          toStr(r.updatedAt),
+        ],
+      );
+    }
+  }
+
+  async listDiscoveredCards(userId: string, status?: string) {
+    if (status) {
+      return this.db.getAllAsync<{
+        id: string;
+        bank_code: string | null;
+        issuer_bank: string;
+        card_product_name: string | null;
+        last4: string;
+        status: string;
+        matched_credit_card_id: string | null;
+        detection_count: number;
+        last_seen_at: string;
+      }>(
+        "SELECT id, bank_code, issuer_bank, card_product_name, last4, status, matched_credit_card_id, detection_count, last_seen_at FROM cached_discovered_cards WHERE user_id = ? AND status = ? ORDER BY last_seen_at DESC",
+        [userId, status],
+      );
+    }
+    return this.db.getAllAsync<{
+      id: string;
+      bank_code: string | null;
+      issuer_bank: string;
+      card_product_name: string | null;
+      last4: string;
+      status: string;
+      matched_credit_card_id: string | null;
+      detection_count: number;
+      last_seen_at: string;
+    }>(
+      "SELECT id, bank_code, issuer_bank, card_product_name, last4, status, matched_credit_card_id, detection_count, last_seen_at FROM cached_discovered_cards WHERE user_id = ? ORDER BY last_seen_at DESC",
+      [userId],
+    );
+  }
+
+  async getSmsPreferences(userId: string) {
+    return this.db.getFirstAsync<{
+      user_id: string;
+      enabled: number;
+      permission_status: string;
+      last_scan_ms: string | null;
+      updated_at: string;
+    }>("SELECT * FROM app_sms_preferences WHERE user_id = ?", [userId]);
+  }
+
+  async setSmsPreferences(
+    userId: string,
+    params: {
+      enabled?: boolean;
+      permissionStatus?: string;
+      lastScanMs?: string | null;
+      nowIso: string;
+    },
+  ): Promise<void> {
+    const existing = await this.getSmsPreferences(userId);
+    const enabled =
+      params.enabled !== undefined ? (params.enabled ? 1 : 0) : (existing?.enabled ?? 0);
+    const permissionStatus = params.permissionStatus ?? existing?.permission_status ?? "UNASKED";
+    const lastScanMs =
+      params.lastScanMs !== undefined ? params.lastScanMs : (existing?.last_scan_ms ?? null);
+
+    await this.db.runAsync(
+      `INSERT INTO app_sms_preferences (user_id, enabled, permission_status, last_scan_ms, updated_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(user_id) DO UPDATE SET
+         enabled = excluded.enabled,
+         permission_status = excluded.permission_status,
+         last_scan_ms = excluded.last_scan_ms,
+         updated_at = excluded.updated_at`,
+      [userId, enabled, permissionStatus, lastScanMs, params.nowIso],
     );
   }
 

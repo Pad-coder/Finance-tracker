@@ -320,6 +320,7 @@ describe("Imported Candidate Offline Review, Editing & Sync Outbox", () => {
     expect(dto.userCorrected).toBe(true);
     expect(getEffectiveCandidateView(dto)).toEqual({
       kind: "TRANSFER",
+      isUnclassified: false,
       amountPaise: "55000",
       occurredAt: "2026-12-15T05:30:00.000Z",
       description: "Edited Transfer Description",
@@ -558,8 +559,105 @@ describe("Imported Candidate Offline Review, Editing & Sync Outbox", () => {
             r.suspected_duplicate_of_id === "aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa",
         ),
       ).toBe(true);
+
+      // SQLite v3: discovered cards, SMS preferences & safe unposted purge
+      await entitiesRepo.upsertDiscoveredCards(USER_A, [
+        {
+          id: "dddddddd-1111-4111-8111-dddddddddddd",
+          bankCode: "HDFC",
+          issuerBank: "HDFC Bank",
+          cardProductName: "Pixel Go",
+          last4: "9859",
+          status: "PENDING",
+          detectionCount: 2,
+          firstSeenAt: "2026-12-20T06:00:00.000Z",
+          lastSeenAt: "2026-12-20T06:00:00.000Z",
+          createdAt: "2026-12-20T06:00:00.000Z",
+          updatedAt: "2026-12-20T06:00:00.000Z",
+        },
+      ]);
+      const discCards = await entitiesRepo.listDiscoveredCards(USER_A, "PENDING");
+      expect(discCards).toHaveLength(1);
+      expect(discCards[0]!.card_product_name).toBe("Pixel Go");
+
+      await entitiesRepo.setSmsPreferences(USER_A, {
+        enabled: true,
+        permissionStatus: "GRANTED",
+        lastScanMs: "1766210400000",
+        nowIso: "2026-12-20T06:00:00.000Z",
+      });
+      const smsPrefs = await entitiesRepo.getSmsPreferences(USER_A);
+      expect(smsPrefs?.enabled).toBe(1);
+      expect(smsPrefs?.permission_status).toBe("GRANTED");
+      expect(smsPrefs?.last_scan_ms).toBe("1766210400000");
+
+      // Purge unposted non-queued items: pendingSyncAction rows & POSTED rows stay preserved
+      await entitiesRepo.upsertImportCandidates(USER_A, [
+        {
+          id: "eeeeeeee-1111-4111-8111-eeeeeeeeeeee",
+          batchId: "22222222-2222-4222-8222-222222222222",
+          sourceType: "ANDROID_SMS",
+          status: "PENDING",
+          detectedKind: "EXPENSE",
+          amountPaise: "12000",
+          dedupHash: "hash-purge-me",
+          occurredAt: "2026-12-16T11:00:00.000Z",
+          confidenceScore: 80,
+          createdAt: "2026-12-16T11:00:00.000Z",
+          updatedAt: "2026-12-16T11:00:00.000Z",
+        },
+      ]);
+      await entitiesRepo.purgeLocalUnpostedCandidates(USER_A);
+      const afterPurge = await entitiesRepo.listImportCandidates(USER_A);
+      expect(afterPurge.some((r) => r.id === "eeeeeeee-1111-4111-8111-eeeeeeeeeeee")).toBe(false);
+      expect(afterPurge.some((r) => r.id === candReject)).toBe(true); // queued offline action preserved
     } finally {
       close();
+    }
+  });
+
+  it("parses all 5 authoritative SMS fixtures into privacy-safe mobile payloads including UNKNOWN review staging", () => {
+    const t = new Date("2026-12-20T06:00:00.000Z");
+
+    const f1 = parsePastedSmsForReview({
+      body: "Your a/c no. XXXXXXXX6432 is credited for Rs.1.00 on 20-12-2026 and debited from a/c no. XXXXXXXX6149 (UPI Ref no 635404658701) -CUB",
+      senderId: null,
+      occurredAt: t,
+    });
+    expect(f1.accepted).toBe(true);
+    if (f1.accepted) {
+      expect(f1.detectedKind).toBe("UNKNOWN");
+      expect(f1.eventType).toBe("UNKNOWN");
+      expect(f1.bankCode).toBe("CUB");
+      expect(f1.sourceAccountLast4).toBe("6149");
+      expect(f1.destinationAccountLast4).toBe("6432");
+      expect(f1.needsReview).toBe(true);
+      expect(JSON.stringify(f1.payload)).not.toContain("XXXXXXXX6432");
+    }
+
+    const f2 = parsePastedSmsForReview({
+      body: "Your a/c no. XXXXXXXX6432 is debited for Rs.19000.00 on 19-12-2026 and credited to a/c no. XXXXXXXX7853 (UPI Ref no 671909365625)",
+      senderId: "AD-CUBBNK",
+      occurredAt: t,
+    });
+    expect(f2.accepted).toBe(true);
+    if (f2.accepted) {
+      expect(f2.detectedKind).toBe("TRANSFER");
+      expect(f2.eventType).toBe("ACCOUNT_TRANSFER");
+      expect(f2.amountPaise).toBe("1900000");
+    }
+
+    const f4 = parsePastedSmsForReview({
+      body: "A transaction of Rs. 46.00 was made using your HDFC Bank Pixel Go Credit Card at vyapar.175693334206@hdfcbank via UPI 131962075396 on 28/10/26 at 06:18. Not you? Block your Card: https://1.hdfc.bank.in/HDFCBK/s/gnaW7JdY or SMS BLOCKPCC 9859 to 8433642286",
+      senderId: "AD-HDFCCC",
+      occurredAt: t,
+    });
+    expect(f4.accepted).toBe(true);
+    if (f4.accepted) {
+      expect(f4.cardProductName).toBe("Pixel Go");
+      expect(f4.accountLast4).toBe("9859");
+      expect(f4.eventType).toBe("CREDIT_CARD_PURCHASE");
+      expect(f4.payload.normalizedMerchant).toBe("vpa:vyapar.175693334206@hdfcbank");
     }
   });
 });

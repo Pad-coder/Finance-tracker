@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
+  analyzeMerchantIdentifier,
   buildDedupCanonicalString,
   floorTo5MinBucketIst,
   parseBankSms,
+  resolveAccountMovementEvent,
   SMS_PARSER_VERSION,
   type BankCode,
   type DetectedTransactionKind,
@@ -629,5 +631,471 @@ describe("Phase 5.1: Shared SMS Parser (59 Realistic Indian Fixtures)", () => {
       merchant: "Amazon India",
     });
     expect(withRef).toContain("|432198765432|");
+  });
+});
+
+describe("Phase 2: Advanced Bank SMS & Credit Card Intelligence", () => {
+  const DEFAULT_TIME = new Date("2026-12-20T06:00:00.000Z"); // 2026-12-20 11:30 IST
+
+  describe("Authoritative 5 Reference SMS Fixtures", () => {
+    it("1. stages CUB bank account incoming credit for review without assuming income or full confidence", () => {
+      const res = parseBankSms({
+        body: "Your a/c no. XXXXXXXX6432 is credited for Rs.1.00 on 20-12-2026 and debited from a/c no. XXXXXXXX6149 (UPI Ref no 635404658701) -CUB",
+        senderId: null,
+        occurredAt: DEFAULT_TIME,
+        requireDltSender: false,
+      });
+
+      expect(res.status).toBe("PARSED");
+      if (res.status !== "PARSED") return;
+
+      expect(res.parserVersion).toBe(SMS_PARSER_VERSION);
+      expect(res.candidate.bankCode).toBe("CUB");
+      expect(res.candidate.bankName).toBe("City Union Bank");
+      expect(res.candidate.eventType).toBe("UNKNOWN");
+      expect(res.candidate.detectedKind).toBe("UNKNOWN");
+      expect(res.candidate.possibleEventTypes).toEqual(["ACCOUNT_TRANSFER", "INCOME"]);
+      expect(res.candidate.reviewReason).toBe("SOURCE_ACCOUNT_OWNERSHIP_UNKNOWN");
+      expect(res.candidate.amountPaise).toBe(100n);
+      expect(res.candidate.accountLast4).toBe("6432");
+      expect(res.candidate.destinationAccountLast4).toBe("6432");
+      expect(res.candidate.sourceAccountLast4).toBe("6149");
+      expect(res.candidate.referenceNumber).toBe("635404658701");
+      expect(res.candidate.cardProductName).toBeNull();
+      expect(res.candidate.isCardInstrument).toBe(false);
+      expect(res.candidate.transactionDateIst).toBe("2026-12-20");
+      expect(res.candidate.transactionTimeIst).toBeNull();
+      expect(res.candidate.suggestedCategoryName).toBeNull();
+      expect(res.candidate.suggestedCategoryReason).toBeNull();
+      expect(res.candidate.needsReview).toBe(true);
+      expect(res.candidate.confidenceScore).toBeLessThan(70);
+
+      // Integration helper resolves to ACCOUNT_TRANSFER when source account is owned by the user,
+      // or INCOME when source account ownership is external
+      expect(resolveAccountMovementEvent(res.candidate, ["6432", "6149"])).toEqual({
+        eventType: "ACCOUNT_TRANSFER",
+        detectedKind: "TRANSFER",
+        suggestedCategoryName: null,
+      });
+      expect(resolveAccountMovementEvent(res.candidate, ["6432"])).toEqual({
+        eventType: "INCOME",
+        detectedKind: "INCOME",
+        suggestedCategoryName: null,
+      });
+    });
+
+    it("2. parses CUB outgoing account transfer as ACCOUNT_TRANSFER / TRANSFER (never expense)", () => {
+      const body =
+        "Your a/c no. XXXXXXXX6432 is debited for Rs.19000.00 on 19-12-2026 and credited to a/c no. XXXXXXXX7853 (UPI Ref no 671909365625)";
+
+      const resWithSender = parseBankSms({
+        body,
+        senderId: "AD-CUBBNK",
+        occurredAt: DEFAULT_TIME,
+        requireDltSender: true,
+      });
+      expect(resWithSender.status).toBe("PARSED");
+      if (resWithSender.status !== "PARSED") return;
+
+      expect(resWithSender.candidate.bankCode).toBe("CUB");
+      expect(resWithSender.candidate.bankName).toBe("City Union Bank");
+      expect(resWithSender.candidate.eventType).toBe("ACCOUNT_TRANSFER");
+      expect(resWithSender.candidate.detectedKind).toBe("TRANSFER");
+      expect(resWithSender.candidate.detectedKind).not.toBe("EXPENSE");
+      expect(resWithSender.candidate.amountPaise).toBe(1900000n);
+      expect(resWithSender.candidate.accountLast4).toBe("6432");
+      expect(resWithSender.candidate.sourceAccountLast4).toBe("6432");
+      expect(resWithSender.candidate.destinationAccountLast4).toBe("7853");
+      expect(resWithSender.candidate.referenceNumber).toBe("671909365625");
+      expect(resWithSender.candidate.transactionDateIst).toBe("2026-12-19");
+      expect(resWithSender.candidate.transactionTimeIst).toBeNull();
+      expect(resWithSender.candidate.occurredAt.toISOString()).toBe(
+        new Date("2026-12-19T00:00:00+05:30").toISOString(),
+      );
+      expect(resWithSender.candidate.suggestedCategoryName).toBeNull();
+      expect(resWithSender.candidate.isCardInstrument).toBe(false);
+
+      // Without sender header, still classifies transfer accurately under GENERIC_UPI without guessing bank
+      const resNoSender = parseBankSms({
+        body,
+        senderId: null,
+        occurredAt: DEFAULT_TIME,
+        requireDltSender: false,
+      });
+      expect(resNoSender.status).toBe("PARSED");
+      if (resNoSender.status !== "PARSED") return;
+      expect(resNoSender.candidate.bankCode).toBe("GENERIC_UPI");
+      expect(resNoSender.candidate.eventType).toBe("ACCOUNT_TRANSFER");
+      expect(resNoSender.candidate.detectedKind).toBe("TRANSFER");
+      expect(resNoSender.candidate.sourceAccountLast4).toBe("6432");
+      expect(resNoSender.candidate.destinationAccountLast4).toBe("7853");
+    });
+
+    it("3. parses ICICI Credit Card purchase with UPI reference and JJ Store merchant", () => {
+      const res = parseBankSms({
+        body: "ICICI Bank Credit Card XX8002 debited for INR 81.00 on 20-Dec-26 for UPI-672059972229-JJ Store. To dispute call 18001080/SMS BLOCK 8002 to 9215676766",
+        senderId: "VK-ICICIC",
+        occurredAt: DEFAULT_TIME,
+        requireDltSender: true,
+      });
+
+      expect(res.status).toBe("PARSED");
+      if (res.status !== "PARSED") return;
+
+      expect(res.candidate.bankCode).toBe("ICICI");
+      expect(res.candidate.bankName).toBe("ICICI Bank");
+      expect(res.candidate.eventType).toBe("CREDIT_CARD_PURCHASE");
+      expect(res.candidate.detectedKind).toBe("EXPENSE");
+      expect(res.candidate.amountPaise).toBe(8100n);
+      expect(res.candidate.accountLast4).toBe("8002");
+      expect(res.candidate.cardProductName).toBeNull();
+      expect(res.candidate.isCardInstrument).toBe(true);
+      expect(res.candidate.merchant).toBe("JJ Store");
+      expect(res.candidate.normalizedMerchant).toBe("JJ STORE");
+      expect(res.candidate.referenceNumber).toBe("672059972229");
+      expect(res.candidate.transactionDateIst).toBe("2026-12-20");
+      expect(res.candidate.transactionTimeIst).toBeNull();
+      expect(res.candidate.suggestedCategoryName).toBe("Shopping");
+      expect(res.candidate.confidenceScore).toBe(100);
+    });
+
+    it("4. parses HDFC Pixel Go Credit Card UPI purchase #1 (Rs. 46.00, 28/10/26 at 06:18, suffix 9859)", () => {
+      const res = parseBankSms({
+        body: "A transaction of Rs. 46.00 was made using your HDFC Bank Pixel Go Credit Card at vyapar.175693334206@hdfcbank via UPI 131962075396 on 28/10/26 at 06:18. Not you? Block your Card: https://1.hdfc.bank.in/HDFCBK/s/gnaW7JdY or SMS BLOCKPCC 9859 to 8433642286",
+        senderId: "AD-HDFCCC",
+        occurredAt: DEFAULT_TIME,
+        requireDltSender: true,
+      });
+
+      expect(res.status).toBe("PARSED");
+      if (res.status !== "PARSED") return;
+
+      expect(res.candidate.bankCode).toBe("HDFC");
+      expect(res.candidate.bankName).toBe("HDFC Bank");
+      expect(res.candidate.eventType).toBe("CREDIT_CARD_PURCHASE");
+      expect(res.candidate.detectedKind).toBe("EXPENSE");
+      expect(res.candidate.amountPaise).toBe(4600n);
+      expect(res.candidate.cardProductName).toBe("Pixel Go");
+      expect(res.candidate.accountLast4).toBe("9859");
+      expect(res.candidate.isCardInstrument).toBe(true);
+      expect(res.candidate.merchant).toBe("vyapar.175693334206@hdfcbank");
+      expect(res.candidate.merchantKind).toBe("OPAQUE_VPA");
+      expect(res.candidate.isOpaqueMerchant).toBe(true);
+      expect(res.candidate.normalizedMerchant).toBe("vpa:vyapar.175693334206@hdfcbank");
+      expect(res.candidate.confidenceReasons.some((r) => r.code === "MERCHANT_EXTRACTED")).toBe(
+        false,
+      );
+      expect(res.candidate.referenceNumber).toBe("131962075396");
+      expect(res.candidate.transactionDateIst).toBe("2026-10-28");
+      expect(res.candidate.transactionTimeIst).toBe("06:18");
+      expect(res.candidate.occurredAt.toISOString()).toBe(
+        new Date("2026-10-28T06:18:00+05:30").toISOString(),
+      );
+      expect(res.candidate.suggestedCategoryName).toBe("Other Expenses");
+      expect(res.candidate.confidenceScore).toBe(100);
+      expect(res.candidate.needsReview).toBe(false);
+    });
+
+    it("5. parses HDFC Pixel Go Credit Card UPI purchase #2 (Rs. 20000.00, 19/10/26 at 13:12, suffix 9859)", () => {
+      const res = parseBankSms({
+        body: "A transaction of Rs. 20000.00 was made using your HDFC Bank Pixel Go Credit Card at 9843094793m@pnb via UPI 131536002542 on 19/10/26 at 13:12. Not you? Block your Card: https://1.hdfc.bank.in/HDFCBK/s/bZv2Eq3A or SMS BLOCKPCC 9859 to 8433642286",
+        senderId: "AD-HDFCCC",
+        occurredAt: DEFAULT_TIME,
+        requireDltSender: true,
+      });
+
+      expect(res.status).toBe("PARSED");
+      if (res.status !== "PARSED") return;
+
+      expect(res.candidate.bankCode).toBe("HDFC");
+      expect(res.candidate.bankName).toBe("HDFC Bank");
+      expect(res.candidate.eventType).toBe("CREDIT_CARD_PURCHASE");
+      expect(res.candidate.detectedKind).toBe("EXPENSE");
+      expect(res.candidate.amountPaise).toBe(2000000n);
+      expect(res.candidate.cardProductName).toBe("Pixel Go");
+      expect(res.candidate.accountLast4).toBe("9859");
+      expect(res.candidate.isCardInstrument).toBe(true);
+      expect(res.candidate.merchant).toBe("9843094793m@pnb");
+      expect(res.candidate.merchantKind).toBe("OPAQUE_VPA");
+      expect(res.candidate.isOpaqueMerchant).toBe(true);
+      expect(res.candidate.normalizedMerchant).toBe("vpa:9843094793m@pnb");
+      expect(res.candidate.confidenceReasons.some((r) => r.code === "MERCHANT_EXTRACTED")).toBe(
+        false,
+      );
+      expect(res.candidate.referenceNumber).toBe("131536002542");
+      expect(res.candidate.transactionDateIst).toBe("2026-10-19");
+      expect(res.candidate.transactionTimeIst).toBe("13:12");
+      expect(res.candidate.occurredAt.toISOString()).toBe(
+        new Date("2026-10-19T13:12:00+05:30").toISOString(),
+      );
+      expect(res.candidate.suggestedCategoryName).toBe("Other Expenses");
+      expect(res.candidate.confidenceScore).toBe(100);
+    });
+  });
+
+  describe("Additional Edge Cases & Intelligence Rules", () => {
+    it("produces identical dedup canonical keys for repeated SMS delivery and duplicate UTR references", () => {
+      const first = parseBankSms({
+        body: "ICICI Bank Credit Card XX8002 debited for INR 81.00 on 20-Dec-26 for UPI-672059972229-JJ Store. To dispute call 18001080/SMS BLOCK 8002 to 9215676766",
+        senderId: "VK-ICICIC",
+        occurredAt: new Date("2026-12-20T06:00:00.000Z"),
+      });
+      const redeliveredLater = parseBankSms({
+        body: "ICICI Bank Credit Card XX8002 debited for INR 81.00 on 20-Dec-26 for UPI-672059972229-JJ Store. To dispute call 18001080/SMS BLOCK 8002 to 9215676766",
+        senderId: "VK-ICICIC",
+        occurredAt: new Date("2026-12-20T14:22:00.000Z"),
+      });
+
+      expect(first.status).toBe("PARSED");
+      expect(redeliveredLater.status).toBe("PARSED");
+      if (first.status !== "PARSED" || redeliveredLater.status !== "PARSED") return;
+
+      const key1 = buildDedupCanonicalString({
+        userId: "user-1",
+        sourceType: "ANDROID_SMS",
+        amountPaise: first.candidate.amountPaise,
+        accountLast4: first.candidate.accountLast4,
+        detectedKind: first.candidate.detectedKind,
+        referenceNumber: first.candidate.referenceNumber,
+        occurredAt: first.candidate.occurredAt,
+        merchant: first.candidate.merchant,
+      });
+      const key2 = buildDedupCanonicalString({
+        userId: "user-1",
+        sourceType: "ANDROID_SMS",
+        amountPaise: redeliveredLater.candidate.amountPaise,
+        accountLast4: redeliveredLater.candidate.accountLast4,
+        detectedKind: redeliveredLater.candidate.detectedKind,
+        referenceNumber: redeliveredLater.candidate.referenceNumber,
+        occurredAt: redeliveredLater.candidate.occurredAt,
+        merchant: redeliveredLater.candidate.merchant,
+      });
+
+      expect(key1).toBe(key2);
+      expect(key1).toContain("|672059972229|");
+    });
+
+    it("handles missing masked card numbers gracefully without inventing digits", () => {
+      const res = parseBankSms({
+        body: "Rs. 450.00 spent on your HDFC Bank Millennia Credit Card at ZOMATO via UPI 445566778899.",
+        senderId: "AD-HDFCCC",
+        occurredAt: DEFAULT_TIME,
+      });
+
+      expect(res.status).toBe("PARSED");
+      if (res.status !== "PARSED") return;
+
+      expect(res.candidate.accountLast4).toBeNull();
+      expect(res.candidate.cardProductName).toBe("Millennia");
+      expect(res.candidate.isCardInstrument).toBe(true);
+      expect(res.candidate.eventType).toBe("CREDIT_CARD_PURCHASE");
+      expect(res.candidate.suggestedCategoryName).toBe("Food");
+    });
+
+    it("distinguishes multiple credit cards from the same bank using cardProductName and suffix", () => {
+      const cardA = parseBankSms({
+        body: "A transaction of Rs. 500.00 was made using your HDFC Bank Pixel Go Credit Card at SWIGGY via UPI 111122223333 on 20/12/26 at 10:00. SMS BLOCKPCC 9859 to 8433642286",
+        senderId: "AD-HDFCCC",
+        occurredAt: DEFAULT_TIME,
+      });
+      const cardB = parseBankSms({
+        body: "Rs 1,299.00 spent on HDFC Bank Regalia Credit Card xx4321 at AMAZON INDIA on 20-12-26.",
+        senderId: "AD-HDFCCC",
+        occurredAt: DEFAULT_TIME,
+      });
+
+      expect(cardA.status).toBe("PARSED");
+      expect(cardB.status).toBe("PARSED");
+      if (cardA.status !== "PARSED" || cardB.status !== "PARSED") return;
+
+      expect(cardA.candidate.cardProductName).toBe("Pixel Go");
+      expect(cardA.candidate.accountLast4).toBe("9859");
+      expect(cardB.candidate.cardProductName).toBe("Regalia");
+      expect(cardB.candidate.accountLast4).toBe("4321");
+    });
+
+    it("classifies credit-card repayments without expense categorization and distinguishes refunds from reversals", () => {
+      const repayment = parseBankSms({
+        body: "Payment of Rs.15,000.00 received towards your HDFC Bank Credit Card xx9859 on 20-12-26.",
+        senderId: "AD-HDFCCC",
+        occurredAt: DEFAULT_TIME,
+      });
+      const refund = parseBankSms({
+        body: "Refund of Rs.899.00 credited back to ICICI Bank Card xx8002 from AMAZON on 20-12-26.",
+        senderId: "VK-ICICIC",
+        occurredAt: DEFAULT_TIME,
+      });
+      const reversal = parseBankSms({
+        body: "Rs 450.00 auto-reversal credited to your ICICI Bank Card XX8002 for UBER trip. RRN 123456789012.",
+        senderId: "VK-ICICIC",
+        occurredAt: DEFAULT_TIME,
+      });
+
+      expect(repayment.status).toBe("PARSED");
+      expect(refund.status).toBe("PARSED");
+      expect(reversal.status).toBe("PARSED");
+      if (
+        repayment.status !== "PARSED" ||
+        refund.status !== "PARSED" ||
+        reversal.status !== "PARSED"
+      ) {
+        return;
+      }
+
+      expect(repayment.candidate.eventType).toBe("CREDIT_CARD_REPAYMENT");
+      expect(repayment.candidate.detectedKind).toBe("CC_PAYMENT");
+      expect(repayment.candidate.suggestedCategoryName).toBeNull();
+
+      expect(refund.candidate.eventType).toBe("REFUND");
+      expect(refund.candidate.detectedKind).toBe("REFUND");
+      expect(refund.candidate.suggestedCategoryName).toBe("Shopping");
+
+      expect(reversal.candidate.eventType).toBe("REVERSAL");
+      expect(reversal.candidate.detectedKind).toBe("REFUND");
+      expect(reversal.candidate.suggestedCategoryName).toBe("Transportation");
+    });
+
+    it("routes unfamiliar ambiguous financial transactions to UNKNOWN review candidates instead of dropping them", () => {
+      const ambiguousTxn = parseBankSms({
+        body: "Transaction alert: Rs. 2,500.00 processed on CUB A/c XXXXXXXX6432 on 20-12-2026 (Ref 635404659999).",
+        senderId: "AD-CUBBNK",
+        occurredAt: DEFAULT_TIME,
+      });
+
+      expect(ambiguousTxn.status).toBe("PARSED");
+      if (ambiguousTxn.status !== "PARSED") return;
+
+      expect(ambiguousTxn.candidate.bankCode).toBe("CUB");
+      expect(ambiguousTxn.candidate.eventType).toBe("UNKNOWN");
+      expect(ambiguousTxn.candidate.detectedKind).toBe("UNKNOWN");
+      expect(ambiguousTxn.candidate.amountPaise).toBe(250000n);
+      expect(ambiguousTxn.candidate.needsReview).toBe(true);
+      expect(ambiguousTxn.candidate.confidenceScore).toBeLessThanOrEqual(55);
+      expect(
+        ambiguousTxn.candidate.confidenceReasons.some((r) => r.code === "AMBIGUOUS_PENALTY"),
+      ).toBe(true);
+    });
+
+    it("never classifies OTP, promotional, declined, pending, or invalid-amount messages as transactions", () => {
+      const blockedSamples = [
+        {
+          body: "Your OTP for HDFC Bank Pixel Go Credit Card txn of Rs. 46.00 at SWIGGY is 445566. Do not share.",
+          reason: "OTP_OR_SECURITY",
+        },
+        {
+          body: "Congratulations! Upgrade your HDFC Pixel Go Credit Card for instant loan up to Rs. 5,00,000. Apply now!",
+          reason: "PROMOTIONAL",
+        },
+        {
+          body: "Your ICICI Bank Credit Card XX8002 txn of Rs. 81.00 at JJ Store was declined due to incorrect PIN.",
+          reason: "DECLINED_OR_FAILED",
+        },
+        {
+          body: "Payment of Rs. 19,000.00 from CUB A/c XX6432 is pending confirmation.",
+          reason: "PENDING_TRANSACTION",
+        },
+        {
+          body: "Your a/c XX6432 debited for Rs. 10.125 at store.",
+          reason: "INVALID_AMOUNT_PRECISION",
+        },
+      ] as const;
+
+      for (const sample of blockedSamples) {
+        const res = parseBankSms({
+          body: sample.body,
+          senderId: "AD-HDFCCC",
+          occurredAt: DEFAULT_TIME,
+        });
+        expect(res.status).toBe("IGNORED");
+        if (res.status === "IGNORED") {
+          expect(res.reason).toBe(sample.reason);
+        }
+      }
+    });
+
+    it("preserves original VPA values and avoids inventing names for opaque HDFC VPA examples", () => {
+      const vpa1 = analyzeMerchantIdentifier("vyapar.175693334206@hdfcbank");
+      const vpa1Upper = analyzeMerchantIdentifier("Vyapar.175693334206@HDFCBANK");
+      const vpa2 = analyzeMerchantIdentifier("9843094793m@pnb");
+      const namedVpa = analyzeMerchantIdentifier("coffee@okaxis");
+      const namedMerchant = analyzeMerchantIdentifier("  JJ Store  ");
+
+      expect(vpa1).toEqual({
+        originalMerchant: "vyapar.175693334206@hdfcbank",
+        merchantKind: "OPAQUE_VPA",
+        isOpaqueMerchant: true,
+        normalizedIdentifier: "vpa:vyapar.175693334206@hdfcbank",
+      });
+      expect(vpa1Upper.normalizedIdentifier).toBe(vpa1.normalizedIdentifier);
+      expect(vpa2).toEqual({
+        originalMerchant: "9843094793m@pnb",
+        merchantKind: "OPAQUE_VPA",
+        isOpaqueMerchant: true,
+        normalizedIdentifier: "vpa:9843094793m@pnb",
+      });
+      expect(namedVpa.merchantKind).toBe("NAMED_VPA");
+      expect(namedVpa.isOpaqueMerchant).toBe(false);
+      expect(namedMerchant).toEqual({
+        originalMerchant: "JJ Store",
+        merchantKind: "NAMED_MERCHANT",
+        isOpaqueMerchant: false,
+        normalizedIdentifier: "JJ STORE",
+      });
+    });
+
+    it("ignores unrelated 4-digit numbers in dispute/block/year text and requires review on conflicting card suffixes", () => {
+      // Unrelated 4-digit numbers (2026, MCC 5812, helpline ext 4455, SMS STOP 9999) must not interfere
+      const cleanWithNoise = parseBankSms({
+        body: "ICICI Bank Credit Card XX8002 debited for INR 500.00 on 20-12-2026 at Store 5812. To dispute call 1800 419 5959 ext 4455 or SMS STOP 9999.",
+        senderId: "VK-ICICIC",
+        occurredAt: DEFAULT_TIME,
+      });
+      expect(cleanWithNoise.status).toBe("PARSED");
+      if (cleanWithNoise.status === "PARSED") {
+        expect(cleanWithNoise.candidate.accountLast4).toBe("8002");
+        expect(cleanWithNoise.candidate.ambiguousCardSuffixes).toEqual([]);
+        expect(cleanWithNoise.candidate.needsReview).toBe(false);
+      }
+
+      // Dispute/helpline numbers alone without a card suffix must remain null
+      const noSuffixWithNoise = parseBankSms({
+        body: "Rs. 650.00 spent on Axis Bank Credit Card at AMAZON. To dispute call 1800 419 5959 ext 4455 or SMS STOP 9999.",
+        senderId: "AX-AXISBK",
+        occurredAt: DEFAULT_TIME,
+      });
+      expect(noSuffixWithNoise.status).toBe("PARSED");
+      if (noSuffixWithNoise.status === "PARSED") {
+        expect(noSuffixWithNoise.candidate.accountLast4).toBeNull();
+      }
+
+      // Multiple conflicting card identifiers must null out accountLast4 and flag review
+      const multiCardConflict = parseBankSms({
+        body: "Rs. 1,200.00 spent on HDFC Bank Credit Card xx4321 linked to Credit Card xx9859 at SWIGGY.",
+        senderId: "AD-HDFCCC",
+        occurredAt: DEFAULT_TIME,
+      });
+      expect(multiCardConflict.status).toBe("PARSED");
+      if (multiCardConflict.status === "PARSED") {
+        expect(multiCardConflict.candidate.accountLast4).toBeNull();
+        expect(multiCardConflict.candidate.ambiguousCardSuffixes).toEqual(["4321", "9859"]);
+        expect(multiCardConflict.candidate.needsReview).toBe(true);
+        expect(multiCardConflict.candidate.reviewReason).toBe("AMBIGUOUS_CARD_SUFFIX");
+        expect(multiCardConflict.candidate.confidenceScore).toBeLessThan(70);
+      }
+
+      // Conflicting card body suffix vs SMS BLOCK suffix must also flag review instead of picking one
+      const blockMismatch = parseBankSms({
+        body: "ICICI Bank Credit Card XX8002 debited for INR 81.00 on 20-Dec-26 at JJ Store. To dispute call 18001080/SMS BLOCK 9999 to 9215676766",
+        senderId: "VK-ICICIC",
+        occurredAt: DEFAULT_TIME,
+      });
+      expect(blockMismatch.status).toBe("PARSED");
+      if (blockMismatch.status === "PARSED") {
+        expect(blockMismatch.candidate.accountLast4).toBeNull();
+        expect(blockMismatch.candidate.ambiguousCardSuffixes).toEqual(["8002", "9999"]);
+        expect(blockMismatch.candidate.needsReview).toBe(true);
+        expect(blockMismatch.candidate.reviewReason).toBe("AMBIGUOUS_CARD_SUFFIX");
+      }
+    });
   });
 });

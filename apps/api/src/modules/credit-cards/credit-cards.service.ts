@@ -124,6 +124,7 @@ export class CreditCardsService {
       ledgerAccountId: card.ledgerAccountId,
       issuerBank: card.issuerBank,
       cardName: card.cardName,
+      displayName: card.displayName,
       last4: card.last4,
       network: card.network,
       currency: "INR",
@@ -229,11 +230,12 @@ export class CreditCardsService {
     );
   }
 
-  async createCard(
+  async createCardInTx(
+    tx: Prisma.TransactionClient,
     userId: string,
     input: CreateCreditCardInput,
     idempotencyKey?: string,
-  ): Promise<{ card: SerializedCreditCard; replayed: boolean }> {
+  ): Promise<{ card: SerializedCreditCard; openingEntryId?: string }> {
     const creditLimitPaise = parsePositivePaiseString(input.creditLimitPaise);
     const minDueFloorPaise = parsePaiseString(input.minDueFloorPaise);
     const openingBalancePaise = input.openingBalancePaise
@@ -246,6 +248,77 @@ export class CreditCardsService {
       throw new CreditLimitExceededError(creditLimitPaise, openingBalancePaise);
     }
 
+    const ledgerAccount = await tx.ledgerAccount.create({
+      data: {
+        userId,
+        name: `${input.issuerBank} - ${input.cardName} (${input.last4})`,
+        type: "LIABILITY",
+        isSystem: false,
+      },
+    });
+
+    const card = await tx.creditCard.create({
+      data: {
+        userId,
+        ledgerAccountId: ledgerAccount.id,
+        issuerBank: input.issuerBank,
+        cardName: input.cardName,
+        displayName: input.displayName ?? null,
+        last4: input.last4,
+        network: input.network,
+        currency: "INR",
+        colorHex: input.colorHex ?? null,
+        creditLimitPaise,
+        statementCycleDay: input.statementCycleDay,
+        gracePeriodDays: input.gracePeriodDays,
+        minDuePercentBps: input.minDuePercentBps,
+        minDueFloorPaise,
+        openingDate,
+      },
+    });
+
+    let openingEntryId: string | undefined;
+    if (openingBalancePaise > 0n) {
+      const openingEntry = await this.ledgerService.recordCardOpeningBalanceInTx(tx, {
+        userId,
+        cardLedgerAccountId: ledgerAccount.id,
+        amountPaise: openingBalancePaise,
+        openingDate,
+        cardName: `${input.cardName} (${input.last4})`,
+        idempotencyKey,
+      });
+      openingEntryId = openingEntry.id;
+    }
+
+    const refreshedLedger = await tx.ledgerAccount.findFirstOrThrow({
+      where: { id: ledgerAccount.id, userId },
+    });
+
+    return {
+      card: this.serializeCard(
+        { ...card, ledgerAccount: refreshedLedger },
+        openingBalancePaise,
+        null,
+        todayIst,
+      ),
+      openingEntryId,
+    };
+  }
+
+  async createCard(
+    userId: string,
+    input: CreateCreditCardInput,
+    idempotencyKey?: string,
+  ): Promise<{ card: SerializedCreditCard; replayed: boolean }> {
+    const creditLimitPaise = parsePositivePaiseString(input.creditLimitPaise);
+    const openingBalancePaise = input.openingBalancePaise
+      ? parsePaiseString(input.openingBalancePaise)
+      : 0n;
+
+    if (openingBalancePaise > creditLimitPaise) {
+      throw new CreditLimitExceededError(creditLimitPaise, openingBalancePaise);
+    }
+
     const res = await this.ledgerService.runIdempotent<SerializedCreditCard>({
       userId,
       idempotencyKey,
@@ -253,60 +326,11 @@ export class CreditCardsService {
       path: "/api/v1/credit-cards",
       requestBody: input,
       execute: async (tx) => {
-        const ledgerAccount = await tx.ledgerAccount.create({
-          data: {
-            userId,
-            name: `${input.issuerBank} - ${input.cardName} (${input.last4})`,
-            type: "LIABILITY",
-            isSystem: false,
-          },
-        });
-
-        const card = await tx.creditCard.create({
-          data: {
-            userId,
-            ledgerAccountId: ledgerAccount.id,
-            issuerBank: input.issuerBank,
-            cardName: input.cardName,
-            last4: input.last4,
-            network: input.network,
-            currency: "INR",
-            colorHex: input.colorHex ?? null,
-            creditLimitPaise,
-            statementCycleDay: input.statementCycleDay,
-            gracePeriodDays: input.gracePeriodDays,
-            minDuePercentBps: input.minDuePercentBps,
-            minDueFloorPaise,
-            openingDate,
-          },
-        });
-
-        let openingEntryId: string | undefined;
-        if (openingBalancePaise > 0n) {
-          const openingEntry = await this.ledgerService.recordCardOpeningBalanceInTx(tx, {
-            userId,
-            cardLedgerAccountId: ledgerAccount.id,
-            amountPaise: openingBalancePaise,
-            openingDate,
-            cardName: `${input.cardName} (${input.last4})`,
-            idempotencyKey,
-          });
-          openingEntryId = openingEntry.id;
-        }
-
-        const refreshedLedger = await tx.ledgerAccount.findFirstOrThrow({
-          where: { id: ledgerAccount.id, userId },
-        });
-
+        const created = await this.createCardInTx(tx, userId, input, idempotencyKey);
         return {
           statusCode: 201,
-          payload: this.serializeCard(
-            { ...card, ledgerAccount: refreshedLedger },
-            openingBalancePaise,
-            null,
-            todayIst,
-          ),
-          journalEntryId: openingEntryId,
+          payload: created.card,
+          journalEntryId: created.openingEntryId,
         };
       },
     });
@@ -355,6 +379,7 @@ export class CreditCardsService {
         data: {
           ...(input.issuerBank !== undefined ? { issuerBank: input.issuerBank } : {}),
           ...(input.cardName !== undefined ? { cardName: input.cardName } : {}),
+          ...(input.displayName !== undefined ? { displayName: input.displayName } : {}),
           ...(input.last4 !== undefined ? { last4: input.last4 } : {}),
           ...(input.network !== undefined ? { network: input.network } : {}),
           ...(input.colorHex !== undefined ? { colorHex: input.colorHex } : {}),

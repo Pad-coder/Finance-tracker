@@ -40,6 +40,8 @@ export async function cleanTestDatabase(db: DatabaseHandle): Promise<void> {
     TRUNCATE TABLE
       "AuditLog",
       "IdempotencyRecord",
+      "MerchantCategoryRule",
+      "DiscoveredCardCandidate",
       "ImportCandidate",
       "ImportBatch",
       "NetWorthSnapshot",

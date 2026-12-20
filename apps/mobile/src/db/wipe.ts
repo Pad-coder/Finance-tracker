@@ -31,6 +31,8 @@ const USER_SCOPED_TABLES = [
   "cached_subscriptions",
   "cached_reminders",
   "cached_import_candidates",
+  "cached_discovered_cards",
+  "app_sms_preferences",
 ] as const;
 
 export async function getUnsyncedOutboxSummary(

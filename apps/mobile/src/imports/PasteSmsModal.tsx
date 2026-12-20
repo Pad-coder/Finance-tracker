@@ -185,16 +185,17 @@ export function PasteSmsModal({
               />
             </View>
             <View style={styles.row}>
-              <Text style={[styles.label, { color: theme.colors.textMuted }]}>
-                Direction / Kind
-              </Text>
+              <Text style={[styles.label, { color: theme.colors.textMuted }]}>Event / Kind</Text>
               <Text style={[styles.value, { color: theme.colors.text }]}>
-                {outcome.detectedKind}
+                {outcome.eventType} ({outcome.detectedKind})
               </Text>
             </View>
             <View style={styles.row}>
               <Text style={[styles.label, { color: theme.colors.textMuted }]}>Bank</Text>
-              <Text style={[styles.value, { color: theme.colors.text }]}>{outcome.bankCode}</Text>
+              <Text style={[styles.value, { color: theme.colors.text }]}>
+                {outcome.bankName}
+                {outcome.cardProductName ? ` · ${outcome.cardProductName}` : ""}
+              </Text>
             </View>
             <View style={styles.row}>
               <Text style={[styles.label, { color: theme.colors.textMuted }]}>Merchant</Text>

@@ -94,9 +94,14 @@ export function EditImportCandidateModal({
     if (visible && candidate) {
       const effective = getEffectiveCandidateView(candidate);
       const dtParts = formatIstDateTimeParts(effective.occurredAt);
+      const rawKind = effective.isUnclassified
+        ? candidate.matchedCreditCardId
+          ? "EXPENSE"
+          : "INCOME"
+        : String(effective.kind);
       setEventType(
         mapStorageKindToEditableEvent(
-          effective.kind,
+          rawKind,
           Boolean(candidate.matchedCreditCardId && !candidate.matchedBankAccountId),
         ),
       );
@@ -282,7 +287,10 @@ export function EditImportCandidateModal({
         {candidate ? (
           <SectionCard title="Original Parser Snapshot">
             <View style={styles.snapshotRow}>
-              <StatusPill label={candidate.detectedKind} tone="gold" />
+              <StatusPill
+                label={candidate.detectedEventType ?? candidate.detectedKind ?? "UNKNOWN"}
+                tone="gold"
+              />
               <MoneyText
                 paise={candidate.amountPaise}
                 style={[styles.snapshotAmt, { color: theme.colors.text }]}
@@ -290,11 +298,27 @@ export function EditImportCandidateModal({
             </View>
             <Text style={[styles.caption, { color: theme.colors.textMuted }]}>
               Merchant: {candidate.merchant ?? "None"} · Date: {candidate.occurredAt.slice(0, 10)}
+              {candidate.bankName ? ` · Bank: ${candidate.bankName}` : ""}
+              {candidate.cardProductName ? ` (${candidate.cardProductName})` : ""}
             </Text>
             <Text style={[styles.caption, { color: theme.colors.textMuted }]}>
               Ref: {candidate.referenceNumber ?? "None"} · Fingerprint:{" "}
               {candidate.dedupHash.slice(0, 12)}…
             </Text>
+            {candidate.reviewReason === "SOURCE_ACCOUNT_OWNERSHIP_UNKNOWN" &&
+            candidate.sourceAccountLast4 ? (
+              <Text style={[styles.caption, { color: theme.colors.warning, marginTop: 4 }]}>
+                Credited to ••{candidate.destinationAccountLast4 ?? candidate.accountLast4} from ••
+                {candidate.sourceAccountLast4}. Pick Account Transfer if ••
+                {candidate.sourceAccountLast4} is yours, or Income if external.
+              </Text>
+            ) : null}
+            {candidate.isOpaqueMerchant && candidate.merchant ? (
+              <Text style={[styles.caption, { color: theme.colors.textMuted, marginTop: 4 }]}>
+                Opaque VPA detected ({candidate.merchant}). Selecting a category teaches RupeeLedger
+                for future transactions.
+              </Text>
+            ) : null}
           </SectionCard>
         ) : null}
 

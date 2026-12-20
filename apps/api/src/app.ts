@@ -72,6 +72,11 @@ export function createApp(options: AppOptions): Express {
   const app = express();
 
   app.disable("x-powered-by");
+  if (env.NODE_ENV === "production") {
+    // Behind Render / Railway / Fly HTTPS reverse proxies, trust the first proxy hop
+    // so express-rate-limit identifies individual clients accurately.
+    app.set("trust proxy", 1);
+  }
   app.use(helmet());
 
   const allowedOrigins = env.CORS_ALLOWED_ORIGINS.split(",")
@@ -103,7 +108,7 @@ export function createApp(options: AppOptions): Express {
   });
 
   // Public health check
-  app.get("/health", async (_req, res) => {
+  const handleHealth = async (_req: express.Request, res: express.Response): Promise<void> => {
     await prisma.$queryRaw`SELECT 1`;
     res.status(200).json({
       success: true,
@@ -113,7 +118,9 @@ export function createApp(options: AppOptions): Express {
         timestamp: new Date().toISOString(),
       },
     });
-  });
+  };
+  app.get("/health", handleHealth);
+  app.get("/api/v1/health", handleHealth);
 
   // Composition root
   const requireAuth = createRequireAuth(prisma, env.JWT_ACCESS_SECRET);

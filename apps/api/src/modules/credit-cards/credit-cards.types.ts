@@ -5,6 +5,7 @@ export interface SerializedCreditCard {
   ledgerAccountId: string;
   issuerBank: string;
   cardName: string;
+  displayName: string | null;
   last4: string;
   network: CardNetwork;
   currency: "INR";

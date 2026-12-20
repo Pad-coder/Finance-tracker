@@ -1,23 +1,29 @@
 import { randomUUID } from "node:crypto";
 import type {
+  CategoryKind,
+  DiscoveredCardCandidate,
   ImportBatch,
   ImportCandidate,
   ImportCandidateStatus,
+  ImportEventType,
+  MerchantCategoryRule,
   Prisma,
   PrismaClient,
   TransactionKind,
 } from "@prisma/client";
 import {
+  analyzeMerchantIdentifier,
   buildDedupCanonicalString,
   CSV_BANK_PRESETS,
+  type CsvColumnMapping,
   CsvValidationError,
   mapStorageKindToEditableEvent,
   paiseToString,
   parseCsvTextWithMapping,
   parsePositivePaiseString,
+  resolveAccountMovementEvent,
   toIstCalendarDate,
   validateImportCandidateEdit,
-  type CsvColumnMapping,
   type EditableImportEventType,
 } from "@rupee-ledger/shared";
 import {
@@ -31,21 +37,27 @@ import { CreditCardsService } from "../credit-cards/credit-cards.service.js";
 import { LedgerService, serializeJournalEntry } from "../ledger/ledger.service.js";
 import { ImportsRepository } from "./imports.repository.js";
 import type {
+  ApproveDiscoveredCardInput,
   ConfirmCandidateInput,
   CsvCommitInput,
   CsvPreviewInput,
   EditCandidateInput,
   LinkCandidateInput,
+  LinkDiscoveredCardInput,
   ListBatchesQuery,
   ListCandidatesQuery,
+  ListCategoryRulesQuery,
+  ListDiscoveredCardsQuery,
+  PurgePendingCandidatesInput,
   RejectCandidateInput,
   SmsBatchIngestInput,
 } from "./imports.schema.js";
 import type {
   CsvPreviewResult,
-  CsvPreviewRowResult,
+  SerializedDiscoveredCardCandidate,
   SerializedImportBatch,
   SerializedImportCandidate,
+  SerializedMerchantCategoryRule,
 } from "./imports.types.js";
 
 function serializeBatch(b: ImportBatch): SerializedImportBatch {
@@ -65,6 +77,11 @@ function serializeBatch(b: ImportBatch): SerializedImportBatch {
   };
 }
 
+function asStringArray(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((item): item is string => typeof item === "string");
+}
+
 function serializeCandidate(c: ImportCandidate): SerializedImportCandidate {
   return {
     id: c.id,
@@ -72,23 +89,38 @@ function serializeCandidate(c: ImportCandidate): SerializedImportCandidate {
     sourceType: c.sourceType,
     status: c.status,
     detectedKind: c.detectedKind,
+    detectedEventType: c.detectedEventType,
+    editedEventType: c.editedEventType,
+    possibleEventTypes: asStringArray(c.possibleEventTypesJson),
     amountPaise: paiseToString(c.amountPaise),
     accountLast4: c.accountLast4,
+    sourceAccountLast4: c.sourceAccountLast4,
+    destinationAccountLast4: c.destinationAccountLast4,
+    ambiguousCardSuffixes: asStringArray(c.ambiguousCardSuffixesJson),
+    bankCode: c.bankCode,
+    bankName: c.bankName,
+    cardProductName: c.cardProductName,
     matchedBankAccountId: c.matchedBankAccountId,
     toBankAccountId: c.toBankAccountId,
     matchedCreditCardId: c.matchedCreditCardId,
+    discoveredCardId: c.discoveredCardId,
     suggestedCategoryId: c.suggestedCategoryId,
+    suggestedCategoryReason: c.suggestedCategoryReason,
     originalTransactionId: c.originalTransactionId,
     senderId: c.senderId,
     merchant: c.merchant,
+    normalizedMerchant: c.normalizedMerchant,
+    merchantKind: c.merchantKind,
+    isOpaqueMerchant: c.isOpaqueMerchant,
     referenceNumber: c.referenceNumber,
     occurredAt: c.occurredAt.toISOString(),
     confidenceScore: c.confidenceScore,
+    reviewReason: c.reviewReason,
     dedupHash: c.dedupHash,
     suspectedDuplicateOfId: c.suspectedDuplicateOfId,
     postedEntryId: c.postedEntryId,
     editedKind: c.editedKind,
-    editedAmountPaise: c.editedAmountPaise !== null ? paiseToString(c.editedAmountPaise) : null,
+    editedAmountPaise: c.editedAmountPaise ? paiseToString(c.editedAmountPaise) : null,
     editedOccurredAt: c.editedOccurredAt ? c.editedOccurredAt.toISOString() : null,
     editedDescription: c.editedDescription,
     editedMerchant: c.editedMerchant,
@@ -99,6 +131,117 @@ function serializeCandidate(c: ImportCandidate): SerializedImportCandidate {
     createdAt: c.createdAt.toISOString(),
     updatedAt: c.updatedAt.toISOString(),
   };
+}
+
+function serializeDiscoveredCard(c: DiscoveredCardCandidate): SerializedDiscoveredCardCandidate {
+  return {
+    id: c.id,
+    bankCode: c.bankCode,
+    issuerBank: c.issuerBank,
+    cardProductName: c.cardProductName,
+    last4: c.last4,
+    status: c.status,
+    matchedCreditCardId: c.matchedCreditCardId,
+    sourceCandidateId: c.sourceCandidateId,
+    sampleSenderId: c.sampleSenderId,
+    detectionCount: c.detectionCount,
+    firstSeenAt: c.firstSeenAt.toISOString(),
+    lastSeenAt: c.lastSeenAt.toISOString(),
+    createdAt: c.createdAt.toISOString(),
+    updatedAt: c.updatedAt.toISOString(),
+  };
+}
+
+function serializeCategoryRule(r: MerchantCategoryRule): SerializedMerchantCategoryRule {
+  return {
+    id: r.id,
+    normalizedMerchant: r.normalizedMerchant,
+    categoryKind: r.categoryKind,
+    categoryId: r.categoryId,
+    originalMerchantExample: r.originalMerchantExample,
+    matchCount: r.matchCount,
+    isActive: r.isActive,
+    lastUsedAt: r.lastUsedAt ? r.lastUsedAt.toISOString() : null,
+    createdAt: r.createdAt.toISOString(),
+    updatedAt: r.updatedAt.toISOString(),
+  };
+}
+
+function toImportEventType(
+  explicitEvent: ImportEventType | undefined,
+  detectedKind: string,
+  isCard: boolean,
+): ImportEventType {
+  if (explicitEvent) return explicitEvent;
+  switch (detectedKind) {
+    case "EXPENSE":
+      return isCard ? "CREDIT_CARD_PURCHASE" : "EXPENSE";
+    case "INCOME":
+      return "INCOME";
+    case "TRANSFER":
+      return "ACCOUNT_TRANSFER";
+    case "CC_PAYMENT":
+      return "CREDIT_CARD_REPAYMENT";
+    case "REFUND":
+      return "REFUND";
+    case "REVERSAL":
+      return "REVERSAL";
+    default:
+      return "UNKNOWN";
+  }
+}
+
+function toStorageTransactionKind(eventType: ImportEventType): TransactionKind | null {
+  switch (eventType) {
+    case "EXPENSE":
+    case "CREDIT_CARD_PURCHASE":
+      return "EXPENSE";
+    case "INCOME":
+      return "INCOME";
+    case "ACCOUNT_TRANSFER":
+      return "TRANSFER";
+    case "CREDIT_CARD_REPAYMENT":
+      return "CC_PAYMENT";
+    case "REFUND":
+      return "REFUND";
+    case "REVERSAL":
+      return "REVERSAL";
+    case "UNKNOWN":
+      return null;
+  }
+}
+
+function toEditableEventType(
+  eventType: ImportEventType | null | undefined,
+): EditableImportEventType | null {
+  switch (eventType) {
+    case "EXPENSE":
+    case "INCOME":
+    case "CREDIT_CARD_PURCHASE":
+    case "REFUND":
+    case "REVERSAL":
+      return eventType;
+    case "ACCOUNT_TRANSFER":
+      return "TRANSFER";
+    case "CREDIT_CARD_REPAYMENT":
+      return "CC_PAYMENT";
+    default:
+      return null;
+  }
+}
+
+function matchesHint(haystack: string, hint: string | null | undefined): boolean {
+  if (!hint) return false;
+  const h = haystack
+    .toLowerCase()
+    .replace(/\bbank\b/g, "")
+    .trim();
+  const q = hint
+    .toLowerCase()
+    .replace(/\bbank\b/g, "")
+    .trim();
+  if (!h || !q) return false;
+  return h.includes(q) || q.includes(h);
 }
 
 export class ImportsService {
@@ -114,7 +257,7 @@ export class ImportsService {
     sourceType: "ANDROID_SMS" | "SHARE_TEXT" | "CSV_BANK" | "CSV_CREDIT_CARD";
     amountPaise: bigint;
     accountLast4?: string | null;
-    detectedKind: "EXPENSE" | "INCOME" | "REFUND" | "CC_PAYMENT" | "TRANSFER";
+    detectedKind: "EXPENSE" | "INCOME" | "REFUND" | "CC_PAYMENT" | "TRANSFER" | "UNKNOWN";
     referenceNumber?: string | null;
     occurredAt: Date;
     merchant?: string | null;
@@ -123,36 +266,112 @@ export class ImportsService {
     return sha256Hex(canonical);
   }
 
-  private async matchInstrumentByLast4(
-    tx: Prisma.TransactionClient,
-    userId: string,
+  private pickMatchingBank(
+    banks: ReadonlyArray<{
+      id: string;
+      bankName: string;
+      last4: string | null;
+      ledgerAccountId: string;
+    }>,
     last4: string | null | undefined,
-  ): Promise<{
-    bankAccountId: string | null;
-    creditCardId: string | null;
-    ledgerAccountId: string | null;
-  }> {
-    if (!last4) {
-      return { bankAccountId: null, creditCardId: null, ledgerAccountId: null };
+    bankHint?: string | null,
+  ) {
+    if (!last4) return { match: null, ambiguous: false };
+    const candidates = banks.filter((b) => b.last4 === last4);
+    if (candidates.length === 0) return { match: null, ambiguous: false };
+    if (candidates.length === 1) return { match: candidates[0]!, ambiguous: false };
+    if (bankHint) {
+      const narrowed = candidates.filter((b) => matchesHint(b.bankName, bankHint));
+      if (narrowed.length === 1) return { match: narrowed[0]!, ambiguous: false };
     }
-    const [bank, card] = await Promise.all([
-      tx.bankAccount.findFirst({
-        where: { userId, last4, isArchived: false },
-        select: { id: true, ledgerAccountId: true },
-      }),
-      tx.creditCard.findFirst({
-        where: { userId, last4, isArchived: false },
-        select: { id: true, ledgerAccountId: true },
-      }),
-    ]);
+    return { match: null, ambiguous: true };
+  }
 
-    if (card && !bank) {
-      return { bankAccountId: null, creditCardId: card.id, ledgerAccountId: card.ledgerAccountId };
+  private pickMatchingCard(
+    cards: ReadonlyArray<{
+      id: string;
+      issuerBank: string;
+      cardName: string;
+      displayName: string | null;
+      last4: string;
+      ledgerAccountId: string;
+    }>,
+    last4: string | null | undefined,
+    bankHint?: string | null,
+    cardProductHint?: string | null,
+  ) {
+    if (!last4) return { match: null, ambiguous: false };
+    let candidates = cards.filter((c) => c.last4 === last4);
+    if (candidates.length === 0) return { match: null, ambiguous: false };
+    if (cardProductHint) {
+      const byProduct = candidates.filter(
+        (c) =>
+          matchesHint(c.cardName, cardProductHint) ||
+          matchesHint(c.displayName ?? "", cardProductHint),
+      );
+      candidates = byProduct;
+      if (candidates.length === 0) {
+        return { match: null, ambiguous: false };
+      }
     }
-    if (bank) {
-      return { bankAccountId: bank.id, creditCardId: null, ledgerAccountId: bank.ledgerAccountId };
+    if (bankHint) {
+      const byBank = candidates.filter((c) => matchesHint(c.issuerBank, bankHint));
+      if (byBank.length > 0) candidates = byBank;
     }
-    return { bankAccountId: null, creditCardId: null, ledgerAccountId: null };
+    if (candidates.length === 1) return { match: candidates[0]!, ambiguous: false };
+    return { match: null, ambiguous: true };
+  }
+
+  private async upsertMerchantRuleInTx(
+    tx: Prisma.TransactionClient,
+    params: {
+      userId: string;
+      normalizedMerchant: string | null | undefined;
+      categoryId: string;
+      categoryKind: CategoryKind;
+      originalMerchantExample: string | null;
+    },
+  ) {
+    const key = params.normalizedMerchant?.trim();
+    if (!key || key === "UNKNOWN") return;
+    if (params.categoryKind !== "EXPENSE" && params.categoryKind !== "INCOME") return;
+
+    const existing = await tx.merchantCategoryRule.findFirst({
+      where: {
+        userId: params.userId,
+        normalizedMerchant: key,
+        categoryKind: params.categoryKind,
+      },
+    });
+
+    const now = new Date();
+    if (existing) {
+      await tx.merchantCategoryRule.update({
+        where: { id: existing.id },
+        data: {
+          categoryId: params.categoryId,
+          originalMerchantExample:
+            params.originalMerchantExample ?? existing.originalMerchantExample,
+          isActive: true,
+          matchCount: { increment: 1 },
+          lastUsedAt: now,
+        },
+      });
+    } else {
+      await tx.merchantCategoryRule.create({
+        data: {
+          id: randomUUID(),
+          userId: params.userId,
+          normalizedMerchant: key,
+          categoryKind: params.categoryKind,
+          categoryId: params.categoryId,
+          originalMerchantExample: params.originalMerchantExample,
+          matchCount: 1,
+          isActive: true,
+          lastUsedAt: now,
+        },
+      });
+    }
   }
 
   async ingestSmsBatch(
@@ -162,6 +381,7 @@ export class ImportsService {
   ): Promise<{
     batch: SerializedImportBatch;
     candidates: SerializedImportCandidate[];
+    discoveredCards: SerializedDiscoveredCardCandidate[];
     replayed: boolean;
   }> {
     const res = await this.ledgerService.runIdempotent({
@@ -171,6 +391,28 @@ export class ImportsService {
       path: "/api/v1/imports/sms/batch",
       requestBody: input,
       execute: async (tx) => {
+        const [activeBanks, activeCards, activeCategories] = await Promise.all([
+          tx.bankAccount.findMany({
+            where: { userId, isArchived: false },
+            select: { id: true, bankName: true, last4: true, ledgerAccountId: true },
+          }),
+          tx.creditCard.findMany({
+            where: { userId, isArchived: false },
+            select: {
+              id: true,
+              issuerBank: true,
+              cardName: true,
+              displayName: true,
+              last4: true,
+              ledgerAccountId: true,
+            },
+          }),
+          tx.category.findMany({
+            where: { userId, isArchived: false },
+            select: { id: true, name: true, kind: true },
+          }),
+        ]);
+
         const batch = await tx.importBatch.create({
           data: {
             id: randomUUID(),
@@ -185,11 +427,30 @@ export class ImportsService {
         let stagedCount = 0;
         let duplicateCount = 0;
         const createdCandidates: ImportCandidate[] = [];
+        const stagedDiscoveredCards = new Map<string, DiscoveredCardCandidate>();
 
         for (const item of input.candidates) {
           const amountPaise = parsePositivePaiseString(item.amountPaise);
           const occurredAt = new Date(item.occurredAt);
           const normalizedRef = item.referenceNumber?.trim().toUpperCase() || null;
+
+          const isCardHint =
+            item.isCardInstrument === true ||
+            item.eventType === "CREDIT_CARD_PURCHASE" ||
+            item.eventType === "CREDIT_CARD_REPAYMENT" ||
+            item.detectedKind === "CC_PAYMENT" ||
+            Boolean(item.cardProductName);
+
+          const detectedEventType = toImportEventType(
+            item.eventType,
+            item.detectedKind,
+            isCardHint,
+          );
+
+          const merchantInfo = analyzeMerchantIdentifier(item.merchant);
+          const normalizedMerchant = item.normalizedMerchant ?? merchantInfo.normalizedIdentifier;
+          const merchantKind = item.merchantKind ?? merchantInfo.merchantKind;
+          const isOpaqueMerchant = item.isOpaqueMerchant ?? merchantInfo.isOpaqueMerchant;
 
           const dedupHash =
             item.dedupHash?.toLowerCase() ??
@@ -204,8 +465,6 @@ export class ImportsService {
               merchant: item.merchant ?? null,
             });
 
-          const matched = await this.matchInstrumentByLast4(tx, userId, item.accountLast4);
-
           // Layer 2: deterministic dedupHash uniqueness
           const existingHash = await this.repo.findCandidateByDedupHash(tx, userId, dedupHash);
           if (existingHash) {
@@ -213,8 +472,184 @@ export class ImportsService {
             continue;
           }
 
-          let status: ImportCandidateStatus =
-            item.confidenceScore < 70 ? "NEEDS_REVIEW" : "PENDING";
+          const bankHint = item.bankName ?? item.bankCode ?? null;
+          let matchedBankAccountId: string | null = null;
+          let toBankAccountId: string | null = null;
+          let matchedCreditCardId: string | null = null;
+          let discoveredCardId: string | null = null;
+          let primaryLedgerAccountId: string | null = null;
+          let resolvedEditedEventType: ImportEventType | null = null;
+          let resolvedEditedKind: TransactionKind | null = null;
+          let reviewReason: string | null = item.reviewReason ?? null;
+
+          const possibleEvents = item.possibleEventTypes ?? [detectedEventType];
+          const srcLast4 =
+            item.sourceAccountLast4 ??
+            (detectedEventType === "ACCOUNT_TRANSFER" ? (item.accountLast4 ?? null) : null);
+          const dstLast4 = item.destinationAccountLast4 ?? null;
+
+          if (
+            detectedEventType === "UNKNOWN" &&
+            possibleEvents.includes("ACCOUNT_TRANSFER") &&
+            srcLast4 &&
+            dstLast4
+          ) {
+            const srcRes = this.pickMatchingBank(activeBanks, srcLast4, bankHint);
+            const dstRes = this.pickMatchingBank(activeBanks, dstLast4, bankHint);
+
+            if (srcRes.match) {
+              const movement = resolveAccountMovementEvent(
+                {
+                  eventType: "UNKNOWN",
+                  detectedKind: "UNKNOWN",
+                  possibleEventTypes: possibleEvents,
+                  sourceAccountLast4: srcLast4,
+                  suggestedCategoryName: null,
+                },
+                [srcRes.match.last4!],
+              );
+              if (movement.eventType === "ACCOUNT_TRANSFER") {
+                resolvedEditedEventType = "ACCOUNT_TRANSFER";
+                resolvedEditedKind = "TRANSFER";
+                matchedBankAccountId = srcRes.match.id;
+                toBankAccountId =
+                  dstRes.match && dstRes.match.id !== srcRes.match.id ? dstRes.match.id : null;
+                primaryLedgerAccountId = srcRes.match.ledgerAccountId;
+                reviewReason = null;
+              }
+            } else {
+              // Source account ownership unknown: keep as UNKNOWN review candidate with dest context
+              matchedBankAccountId = dstRes.match?.id ?? null;
+              primaryLedgerAccountId = dstRes.match?.ledgerAccountId ?? null;
+              reviewReason = reviewReason ?? "SOURCE_ACCOUNT_OWNERSHIP_UNKNOWN";
+            }
+          } else if (detectedEventType === "ACCOUNT_TRANSFER") {
+            const srcRes = this.pickMatchingBank(
+              activeBanks,
+              srcLast4 ?? item.accountLast4,
+              bankHint,
+            );
+            const dstRes = this.pickMatchingBank(activeBanks, dstLast4, bankHint);
+            matchedBankAccountId = srcRes.match?.id ?? null;
+            toBankAccountId =
+              dstRes.match && dstRes.match.id !== matchedBankAccountId ? dstRes.match.id : null;
+            primaryLedgerAccountId = srcRes.match?.ledgerAccountId ?? null;
+          } else if (isCardHint) {
+            const hasConflictSuffix = (item.ambiguousCardSuffixes?.length ?? 0) > 1;
+            const cardSuffix = hasConflictSuffix ? null : (item.accountLast4 ?? null);
+            const cardRes = this.pickMatchingCard(
+              activeCards,
+              cardSuffix,
+              bankHint,
+              item.cardProductName,
+            );
+
+            if (cardRes.match) {
+              matchedCreditCardId = cardRes.match.id;
+              primaryLedgerAccountId = cardRes.match.ledgerAccountId;
+            } else if (cardRes.ambiguous || hasConflictSuffix) {
+              reviewReason = reviewReason ?? "AMBIGUOUS_CARD_SUFFIX";
+            } else if (cardSuffix) {
+              // Unknown card suffix: stage DiscoveredCardCandidate cleanly without auto-creating CreditCard
+              const issuerBank = (item.bankName ?? item.bankCode ?? "Unknown Bank").slice(0, 100);
+              const productName = item.cardProductName?.trim() || null;
+              const productKey = productName ? productName.toUpperCase() : "";
+              const existingDisc = await tx.discoveredCardCandidate.findFirst({
+                where: {
+                  userId,
+                  issuerBank,
+                  productKey,
+                  last4: cardSuffix,
+                },
+              });
+              const now = new Date();
+              if (existingDisc) {
+                const updatedDisc = await tx.discoveredCardCandidate.update({
+                  where: { id: existingDisc.id },
+                  data: {
+                    detectionCount: { increment: 1 },
+                    lastSeenAt: now,
+                    ...(existingDisc.status === "APPROVED" && existingDisc.matchedCreditCardId
+                      ? {}
+                      : { sampleSenderId: item.senderId ?? existingDisc.sampleSenderId }),
+                  },
+                });
+                if (updatedDisc.status === "APPROVED" && updatedDisc.matchedCreditCardId) {
+                  matchedCreditCardId = updatedDisc.matchedCreditCardId;
+                } else if (updatedDisc.status === "PENDING") {
+                  discoveredCardId = updatedDisc.id;
+                  stagedDiscoveredCards.set(updatedDisc.id, updatedDisc);
+                }
+              } else {
+                const createdDisc = await tx.discoveredCardCandidate.create({
+                  data: {
+                    id: randomUUID(),
+                    userId,
+                    bankCode: item.bankCode ?? null,
+                    issuerBank,
+                    cardProductName: productName,
+                    productKey,
+                    last4: cardSuffix,
+                    status: "PENDING",
+                    sampleSenderId: item.senderId ?? null,
+                    detectionCount: 1,
+                    firstSeenAt: now,
+                    lastSeenAt: now,
+                  },
+                });
+                discoveredCardId = createdDisc.id;
+                stagedDiscoveredCards.set(createdDisc.id, createdDisc);
+              }
+            }
+          } else {
+            const bankRes = this.pickMatchingBank(activeBanks, item.accountLast4, bankHint);
+            matchedBankAccountId = bankRes.match?.id ?? null;
+            primaryLedgerAccountId = bankRes.match?.ledgerAccountId ?? null;
+          }
+
+          // Category suggestion via learned MerchantCategoryRule -> deterministic keyword match
+          const effectiveForCat = resolvedEditedEventType ?? detectedEventType;
+          let suggestedCategoryId: string | null = null;
+          let suggestedCategoryReason: string | null = null;
+          if (
+            effectiveForCat === "EXPENSE" ||
+            effectiveForCat === "CREDIT_CARD_PURCHASE" ||
+            effectiveForCat === "INCOME" ||
+            effectiveForCat === "REFUND"
+          ) {
+            const catKind: CategoryKind = effectiveForCat === "INCOME" ? "INCOME" : "EXPENSE";
+            if (normalizedMerchant && normalizedMerchant !== "UNKNOWN") {
+              const learned = await this.repo.findActiveCategoryRule(
+                tx,
+                userId,
+                normalizedMerchant,
+                catKind,
+              );
+              if (learned && !learned.category.isArchived) {
+                suggestedCategoryId = learned.categoryId;
+                suggestedCategoryReason = "Learned from prior user corrections";
+              }
+            }
+            if (!suggestedCategoryId && item.suggestedCategoryName) {
+              const nameLower = item.suggestedCategoryName.trim().toLowerCase();
+              const catMatch = activeCategories.find(
+                (c) => c.kind === catKind && c.name.toLowerCase() === nameLower,
+              );
+              if (catMatch) {
+                suggestedCategoryId = catMatch.id;
+                suggestedCategoryReason =
+                  item.suggestedCategoryReason ?? `Matched category suggestion ${catMatch.name}`;
+              }
+            }
+          }
+
+          const forceNeedsReview =
+            (detectedEventType === "UNKNOWN" && !resolvedEditedEventType) ||
+            (item.ambiguousCardSuffixes?.length ?? 0) > 1 ||
+            item.needsReview === true ||
+            item.confidenceScore < 70;
+
+          let status: ImportCandidateStatus = forceNeedsReview ? "NEEDS_REVIEW" : "PENDING";
           let suspectedDuplicateOfId: string | null = null;
 
           // Layer 1: exact UTR/reference match
@@ -233,7 +668,7 @@ export class ImportsService {
               userId,
               amountPaise,
               occurredAt,
-              ledgerAccountId: matched.ledgerAccountId,
+              ledgerAccountId: primaryLedgerAccountId,
             });
             if (fuzzyEntryId) {
               status = "POSSIBLE_DUPLICATE";
@@ -241,6 +676,7 @@ export class ImportsService {
             }
           }
 
+          const storageKind = toStorageTransactionKind(detectedEventType);
           const created = await tx.importCandidate.create({
             data: {
               id: randomUUID(),
@@ -248,20 +684,53 @@ export class ImportsService {
               batchId: batch.id,
               sourceType: item.sourceType,
               status,
-              detectedKind: item.detectedKind,
+              detectedKind: storageKind,
+              detectedEventType,
+              editedKind: resolvedEditedKind,
+              editedEventType: resolvedEditedEventType,
+              possibleEventTypesJson: possibleEvents,
               amountPaise,
               accountLast4: item.accountLast4 ?? null,
-              matchedBankAccountId: matched.bankAccountId,
-              matchedCreditCardId: matched.creditCardId,
+              sourceAccountLast4: srcLast4,
+              destinationAccountLast4: dstLast4,
+              ambiguousCardSuffixesJson:
+                item.ambiguousCardSuffixes && item.ambiguousCardSuffixes.length > 0
+                  ? item.ambiguousCardSuffixes
+                  : undefined,
+              bankCode: item.bankCode ?? null,
+              bankName: item.bankName ?? null,
+              cardProductName: item.cardProductName ?? null,
+              matchedBankAccountId,
+              toBankAccountId,
+              matchedCreditCardId,
+              discoveredCardId,
+              suggestedCategoryId,
+              suggestedCategoryReason,
               senderId: item.senderId ?? null,
               merchant: item.merchant ?? null,
+              normalizedMerchant: normalizedMerchant === "UNKNOWN" ? null : normalizedMerchant,
+              merchantKind,
+              isOpaqueMerchant,
               referenceNumber: normalizedRef,
               occurredAt,
               confidenceScore: item.confidenceScore,
+              reviewReason,
               dedupHash,
               suspectedDuplicateOfId,
             },
           });
+
+          // Link sourceCandidateId cleanly on newly created DiscoveredCardCandidate if empty
+          if (discoveredCardId) {
+            const disc = stagedDiscoveredCards.get(discoveredCardId);
+            if (disc && !disc.sourceCandidateId) {
+              const updatedDisc = await tx.discoveredCardCandidate.update({
+                where: { id: discoveredCardId },
+                data: { sourceCandidateId: created.id },
+              });
+              stagedDiscoveredCards.set(discoveredCardId, updatedDisc);
+            }
+          }
 
           createdCandidates.push(created);
           if (status !== "DUPLICATE_EXACT") {
@@ -284,6 +753,7 @@ export class ImportsService {
               totalRows: updatedBatch.totalRows,
               stagedCount,
               duplicateCount,
+              discoveredCardsCount: stagedDiscoveredCards.size,
             },
           },
         });
@@ -293,6 +763,9 @@ export class ImportsService {
           payload: {
             batch: serializeBatch(updatedBatch),
             candidates: createdCandidates.map(serializeCandidate),
+            discoveredCards: Array.from(stagedDiscoveredCards.values()).map(
+              serializeDiscoveredCard,
+            ),
           },
         };
       },
@@ -374,47 +847,49 @@ export class ImportsService {
       parsed = parseCsvTextWithMapping(input.csvContent, mapping, { dateFormat });
     } catch (err) {
       if (err instanceof CsvValidationError) {
-        throw new ValidationError(err.message, { code: err.code });
+        throw new ValidationError(err.message);
       }
       throw err;
     }
 
-    const rows: CsvPreviewRowResult[] = [];
+    if (parsed.totalDataRows === 0) {
+      throw new ValidationError("CSV contains no data rows.");
+    }
+
+    const evaluatedRows: CsvPreviewResult["rows"] = [];
     let readyCount = 0;
     let duplicateExactCount = 0;
     let possibleDuplicateCount = 0;
 
     for (const row of parsed.validRows) {
+      const occurredAt = new Date(row.dateIso);
       const detectedKind: "EXPENSE" | "INCOME" = row.direction === "DEBIT" ? "EXPENSE" : "INCOME";
-      const occurredAt = new Date(`${row.dateIso}T09:00:00.000Z`);
-      const normalizedRef = row.referenceNumber?.trim().toUpperCase() || null;
-
       const dedupHash = this.computeServerDedupHash({
         userId,
         sourceType: input.sourceType,
         amountPaise: row.amountPaise,
         accountLast4: targetLast4,
         detectedKind,
-        referenceNumber: normalizedRef,
+        referenceNumber: row.referenceNumber,
         occurredAt,
         merchant: row.description,
       });
 
-      let status: CsvPreviewRowResult["status"] = "READY";
+      const existingHash = await this.repo.findCandidateByDedupHash(tx, userId, dedupHash);
+      let rowStatus: "READY" | "DUPLICATE_EXACT" | "POSSIBLE_DUPLICATE" = "READY";
       let suspectedDuplicateOfId: string | null = null;
 
-      const existingHash = await this.repo.findCandidateByDedupHash(tx, userId, dedupHash);
       if (existingHash) {
-        status = "DUPLICATE_EXACT";
-      } else if (normalizedRef) {
-        const refMatch = await this.repo.findExactReferenceMatch(tx, userId, normalizedRef);
+        rowStatus = "DUPLICATE_EXACT";
+      } else if (row.referenceNumber) {
+        const refMatch = await this.repo.findExactReferenceMatch(tx, userId, row.referenceNumber);
         if (refMatch.entryId || refMatch.candidateId) {
-          status = "DUPLICATE_EXACT";
+          rowStatus = "DUPLICATE_EXACT";
           suspectedDuplicateOfId = refMatch.entryId;
         }
       }
 
-      if (status === "READY") {
+      if (rowStatus === "READY") {
         const fuzzyId = await this.repo.findFuzzyDuplicateEntry(tx, {
           userId,
           amountPaise: row.amountPaise,
@@ -422,25 +897,25 @@ export class ImportsService {
           ledgerAccountId: targetLedgerAccountId,
         });
         if (fuzzyId) {
-          status = "POSSIBLE_DUPLICATE";
+          rowStatus = "POSSIBLE_DUPLICATE";
           suspectedDuplicateOfId = fuzzyId;
         }
       }
 
-      if (status === "READY") readyCount += 1;
-      else if (status === "DUPLICATE_EXACT") duplicateExactCount += 1;
-      else possibleDuplicateCount += 1;
+      if (rowStatus === "DUPLICATE_EXACT") duplicateExactCount += 1;
+      else if (rowStatus === "POSSIBLE_DUPLICATE") possibleDuplicateCount += 1;
+      else readyCount += 1;
 
-      rows.push({
+      evaluatedRows.push({
         rowIndex: row.rowIndex,
         dateIso: row.dateIso,
         description: row.description,
-        referenceNumber: normalizedRef,
+        referenceNumber: row.referenceNumber,
         amountPaise: paiseToString(row.amountPaise),
         direction: row.direction,
         detectedKind,
         formulaSanitized: row.formulaSanitized,
-        status,
+        status: rowStatus,
         dedupHash,
         suspectedDuplicateOfId,
       });
@@ -454,7 +929,7 @@ export class ImportsService {
       duplicateExactCount,
       possibleDuplicateCount,
       invalidCount: parsed.errors.length,
-      rows,
+      rows: evaluatedRows,
       errors: parsed.errors,
       targetLedgerAccountId,
       targetLast4,
@@ -462,28 +937,21 @@ export class ImportsService {
   }
 
   async previewCsv(userId: string, input: CsvPreviewInput): Promise<CsvPreviewResult> {
-    const evalResult = await this.prisma.$transaction((tx) =>
-      this.evaluateCsvPreview(tx, userId, input),
-    );
-    const {
-      targetLedgerAccountId: _omitLedger,
-      targetLast4: _omitLast4,
-      ...publicResult
-    } = evalResult;
-    void _omitLedger;
-    void _omitLast4;
-    return publicResult;
+    const res = await this.prisma.$transaction((tx) => this.evaluateCsvPreview(tx, userId, input));
+    return {
+      sourceType: res.sourceType,
+      bankPreset: res.bankPreset,
+      totalRows: res.totalRows,
+      readyCount: res.readyCount,
+      duplicateExactCount: res.duplicateExactCount,
+      possibleDuplicateCount: res.possibleDuplicateCount,
+      invalidCount: res.invalidCount,
+      rows: res.rows,
+      errors: res.errors,
+    };
   }
 
-  async commitCsv(
-    userId: string,
-    input: CsvCommitInput,
-    idempotencyKey?: string,
-  ): Promise<{
-    batch: SerializedImportBatch;
-    candidates: SerializedImportCandidate[];
-    replayed: boolean;
-  }> {
+  async commitCsv(userId: string, input: CsvCommitInput, idempotencyKey?: string) {
     const res = await this.ledgerService.runIdempotent({
       userId,
       idempotencyKey,
@@ -501,8 +969,6 @@ export class ImportsService {
             fileName: input.fileName ?? null,
             bankPreset: input.bankPreset ?? null,
             totalRows: preview.totalRows,
-            stagedCount: 0,
-            duplicateCount: 0,
             failedCount: preview.invalidCount,
             errorSummaryJson: preview.errors.length > 0 ? preview.errors : undefined,
             idempotencyKey: idempotencyKey ?? null,
@@ -519,14 +985,16 @@ export class ImportsService {
             continue;
           }
 
-          const existingHash = await this.repo.findCandidateByDedupHash(tx, userId, row.dedupHash);
-          if (existingHash) {
+          const dup = await this.repo.findCandidateByDedupHash(tx, userId, row.dedupHash);
+          if (dup) {
             duplicateCount += 1;
             continue;
           }
 
-          const status: ImportCandidateStatus =
-            row.status === "POSSIBLE_DUPLICATE" ? "POSSIBLE_DUPLICATE" : "PENDING";
+          const detectedEventType: ImportEventType =
+            row.detectedKind === "EXPENSE" && input.targetCreditCardId
+              ? "CREDIT_CARD_PURCHASE"
+              : row.detectedKind;
 
           const created = await tx.importCandidate.create({
             data: {
@@ -534,16 +1002,17 @@ export class ImportsService {
               userId,
               batchId: batch.id,
               sourceType: input.sourceType,
-              status,
+              status: row.status === "POSSIBLE_DUPLICATE" ? "POSSIBLE_DUPLICATE" : "PENDING",
               detectedKind: row.detectedKind,
+              detectedEventType,
               amountPaise: parsePositivePaiseString(row.amountPaise),
               accountLast4: preview.targetLast4,
               matchedBankAccountId: input.targetBankAccountId ?? null,
               matchedCreditCardId: input.targetCreditCardId ?? null,
               merchant: row.description.slice(0, 120),
               referenceNumber: row.referenceNumber,
-              occurredAt: new Date(`${row.dateIso}T09:00:00.000Z`),
-              confidenceScore: status === "POSSIBLE_DUPLICATE" ? 60 : 85,
+              occurredAt: new Date(row.dateIso),
+              confidenceScore: 90,
               dedupHash: row.dedupHash,
               suspectedDuplicateOfId: row.suspectedDuplicateOfId,
             },
@@ -561,11 +1030,10 @@ export class ImportsService {
         await tx.auditLog.create({
           data: {
             userId,
-            action: "IMPORT_BATCH_COMMITTED",
+            action: "CSV_BATCH_COMMITTED",
             entityType: "ImportBatch",
             entityId: updatedBatch.id,
             metadata: {
-              sourceType: updatedBatch.sourceType,
               totalRows: updatedBatch.totalRows,
               stagedCount,
               duplicateCount,
@@ -622,9 +1090,70 @@ export class ImportsService {
     userId: string,
     candidate: ImportCandidate,
     input: EditCandidateInput,
+    allowUnclassifiedMetadataOnly = false,
   ) {
     const baseKind = candidate.editedKind ?? candidate.detectedKind;
-    const targetStorageKind = input.detectedKind ?? baseKind;
+    const baseEvent = candidate.editedEventType ?? candidate.detectedEventType;
+
+    // If candidate is UNKNOWN and caller still has not chosen an event type
+    if (
+      baseKind === null &&
+      baseEvent === "UNKNOWN" &&
+      input.eventType === undefined &&
+      input.detectedKind === undefined
+    ) {
+      if (!allowUnclassifiedMetadataOnly) {
+        throw new ValidationError(
+          "Transaction type is UNKNOWN. Select an event type (e.g., Expense, Income, Transfer, Card Purchase) before confirming.",
+        );
+      }
+
+      const amountPaise = input.amountPaise
+        ? parsePositivePaiseString(input.amountPaise)
+        : (candidate.editedAmountPaise ?? candidate.amountPaise);
+      const occurredAt = input.occurredAt
+        ? new Date(input.occurredAt)
+        : (candidate.editedOccurredAt ?? candidate.occurredAt);
+      const description = (
+        input.description ??
+        candidate.editedDescription ??
+        input.merchant ??
+        candidate.editedMerchant ??
+        candidate.merchant ??
+        "Unclassified Import"
+      ).trim();
+
+      return {
+        isStillUnknown: true as const,
+        eventType: null,
+        editedEventType: "UNKNOWN" as ImportEventType,
+        ledgerKind: null,
+        amountPaise,
+        occurredAt,
+        description,
+        merchant:
+          input.merchant !== undefined
+            ? input.merchant
+            : (candidate.editedMerchant ?? candidate.merchant),
+        notes: input.notes !== undefined ? input.notes : candidate.editedNotes,
+        bankAccountId:
+          input.bankAccountId !== undefined ? input.bankAccountId : candidate.matchedBankAccountId,
+        toBankAccountId:
+          input.toBankAccountId !== undefined ? input.toBankAccountId : candidate.toBankAccountId,
+        creditCardId:
+          input.creditCardId !== undefined ? input.creditCardId : candidate.matchedCreditCardId,
+        categoryId:
+          input.categoryId !== undefined ? input.categoryId : candidate.suggestedCategoryId,
+        categoryKind: null,
+        originalTransactionId:
+          input.originalTransactionId !== undefined
+            ? input.originalTransactionId
+            : candidate.originalTransactionId,
+        hasCorrection: true,
+      };
+    }
+
+    const targetStorageKind = input.detectedKind ?? baseKind ?? "EXPENSE";
 
     let bankAccountId: string | null =
       input.bankAccountId !== undefined ? input.bankAccountId : candidate.matchedBankAccountId;
@@ -639,7 +1168,6 @@ export class ImportsService {
         ? input.originalTransactionId
         : candidate.originalTransactionId;
 
-    // Preserve Phase 5.2 implicit instrument switching when only one ID is passed for non-repayment kinds
     if (input.eventType === undefined && targetStorageKind !== "CC_PAYMENT") {
       if (input.bankAccountId && input.creditCardId === undefined) {
         creditCardId = null;
@@ -652,32 +1180,29 @@ export class ImportsService {
       input.eventType ??
       (input.detectedKind === "EXPENSE" && creditCardId && !bankAccountId
         ? "CREDIT_CARD_PURCHASE"
-        : mapStorageKindToEditableEvent(
+        : (toEditableEventType(baseEvent) ??
+          mapStorageKindToEditableEvent(
             targetStorageKind,
             Boolean(creditCardId && !bankAccountId),
-          ));
+          )));
 
-    // Automatically clear irrelevant association fields when caller explicitly changes eventType
-    if (input.eventType === "CREDIT_CARD_PURCHASE" && input.bankAccountId === undefined) {
+    if (eventType === "CREDIT_CARD_PURCHASE" && input.bankAccountId === undefined) {
       bankAccountId = null;
     }
-    if (
-      (input.eventType === "EXPENSE" || input.eventType === "INCOME") &&
-      input.creditCardId === undefined
-    ) {
+    if ((eventType === "EXPENSE" || eventType === "INCOME") && input.creditCardId === undefined) {
       creditCardId = null;
     }
-    if (input.eventType === "TRANSFER" || input.eventType === "CC_PAYMENT") {
+    if (eventType === "TRANSFER" || eventType === "CC_PAYMENT") {
       if (input.categoryId === undefined) {
         categoryId = null;
       }
     }
-    if (input.eventType !== "TRANSFER" && input.toBankAccountId === undefined) {
+    if (eventType !== "TRANSFER" && input.toBankAccountId === undefined) {
       toBankAccountId = null;
     }
     if (
-      input.eventType !== "REFUND" &&
-      input.eventType !== "REVERSAL" &&
+      eventType !== "REFUND" &&
+      eventType !== "REVERSAL" &&
       input.originalTransactionId === undefined
     ) {
       originalTransactionId = null;
@@ -741,6 +1266,11 @@ export class ImportsService {
     const norm = validation.normalized;
     const editedAmountPaise = parsePositivePaiseString(norm.amountPaise);
     const editedOccurredAt = new Date(norm.occurredAtIso);
+    const mappedEditedEventType = toImportEventType(
+      undefined,
+      norm.ledgerKind,
+      norm.eventType === "CREDIT_CARD_PURCHASE" || Boolean(norm.creditCardId),
+    );
 
     const hasCorrection =
       candidate.userCorrected ||
@@ -758,7 +1288,9 @@ export class ImportsService {
       input.creditCardId !== undefined;
 
     return {
+      isStillUnknown: false as const,
       eventType: norm.eventType,
+      editedEventType: mappedEditedEventType,
       ledgerKind: norm.ledgerKind as TransactionKind,
       amountPaise: editedAmountPaise,
       occurredAt: editedOccurredAt,
@@ -769,9 +1301,59 @@ export class ImportsService {
       toBankAccountId: norm.toBankAccountId,
       creditCardId: norm.creditCardId,
       categoryId: norm.categoryId,
+      categoryKind,
       originalTransactionId: norm.originalTransactionId,
       hasCorrection,
     };
+  }
+
+  private async verifyCandidateReferencesOwnership(
+    tx: Prisma.TransactionClient,
+    userId: string,
+    refs: {
+      bankAccountId: string | null;
+      toBankAccountId: string | null;
+      creditCardId: string | null;
+      originalTransactionId: string | null;
+    },
+  ) {
+    if (refs.bankAccountId) {
+      const bank = await tx.bankAccount.findFirst({
+        where: { id: refs.bankAccountId, userId },
+        select: { id: true, isArchived: true },
+      });
+      if (!bank) throw new NotFoundError("Bank account not found.");
+      if (bank.isArchived) {
+        throw new ConflictError("ACCOUNT_ARCHIVED", "Archived bank account cannot be used.");
+      }
+    }
+    if (refs.toBankAccountId) {
+      const dst = await tx.bankAccount.findFirst({
+        where: { id: refs.toBankAccountId, userId },
+        select: { id: true, isArchived: true },
+      });
+      if (!dst) throw new NotFoundError("Destination bank account not found.");
+      if (dst.isArchived) {
+        throw new ConflictError("ACCOUNT_ARCHIVED", "Archived destination account cannot be used.");
+      }
+    }
+    if (refs.creditCardId) {
+      const card = await tx.creditCard.findFirst({
+        where: { id: refs.creditCardId, userId },
+        select: { id: true, isArchived: true },
+      });
+      if (!card) throw new NotFoundError("Credit card not found.");
+      if (card.isArchived) {
+        throw new ConflictError("ACCOUNT_ARCHIVED", "Archived credit card cannot be used.");
+      }
+    }
+    if (refs.originalTransactionId) {
+      const orig = await tx.journalEntry.findFirst({
+        where: { id: refs.originalTransactionId, userId },
+        select: { id: true },
+      });
+      if (!orig) throw new NotFoundError("Original transaction not found.");
+    }
   }
 
   async editCandidate(userId: string, candidateId: string, input: EditCandidateInput) {
@@ -792,56 +1374,23 @@ export class ImportsService {
         );
       }
 
-      const resolved = await this.resolveAndValidateCandidateEdit(tx, userId, candidate, input);
+      const resolved = await this.resolveAndValidateCandidateEdit(
+        tx,
+        userId,
+        candidate,
+        input,
+        true,
+      );
 
-      // Verify ownership of referenced accounts/cards/original entry on edit as well
-      if (resolved.bankAccountId) {
-        const bank = await tx.bankAccount.findFirst({
-          where: { id: resolved.bankAccountId, userId },
-          select: { id: true, isArchived: true },
-        });
-        if (!bank) throw new NotFoundError("Bank account not found.");
-        if (bank.isArchived) {
-          throw new ConflictError("ACCOUNT_ARCHIVED", "Archived bank account cannot be used.");
-        }
-      }
-      if (resolved.toBankAccountId) {
-        const dst = await tx.bankAccount.findFirst({
-          where: { id: resolved.toBankAccountId, userId },
-          select: { id: true, isArchived: true },
-        });
-        if (!dst) throw new NotFoundError("Destination bank account not found.");
-        if (dst.isArchived) {
-          throw new ConflictError(
-            "ACCOUNT_ARCHIVED",
-            "Archived destination account cannot be used.",
-          );
-        }
-      }
-      if (resolved.creditCardId) {
-        const card = await tx.creditCard.findFirst({
-          where: { id: resolved.creditCardId, userId },
-          select: { id: true, isArchived: true },
-        });
-        if (!card) throw new NotFoundError("Credit card not found.");
-        if (card.isArchived) {
-          throw new ConflictError("ACCOUNT_ARCHIVED", "Archived credit card cannot be used.");
-        }
-      }
-      if (resolved.originalTransactionId) {
-        const orig = await tx.journalEntry.findFirst({
-          where: { id: resolved.originalTransactionId, userId },
-          select: { id: true },
-        });
-        if (!orig) throw new NotFoundError("Original transaction not found.");
-      }
+      await this.verifyCandidateReferencesOwnership(tx, userId, resolved);
 
       const now = new Date();
       const updated = await tx.importCandidate.update({
         where: { id: candidate.id },
         data: {
-          // Original parser fields (detectedKind, amountPaise, occurredAt, merchant, referenceNumber, dedupHash) remain UNCHANGED
+          // Original parser snapshot (detectedKind, detectedEventType, amountPaise, occurredAt, merchant, referenceNumber, dedupHash) remain UNCHANGED
           editedKind: resolved.ledgerKind,
+          editedEventType: resolved.editedEventType,
           editedAmountPaise: resolved.amountPaise,
           editedOccurredAt: resolved.occurredAt,
           editedDescription: resolved.description,
@@ -857,6 +1406,24 @@ export class ImportsService {
         },
       });
 
+      if (
+        input.learnCategoryRule !== false &&
+        input.categoryId &&
+        resolved.categoryId &&
+        resolved.categoryKind
+      ) {
+        const merchantKey =
+          candidate.normalizedMerchant ??
+          analyzeMerchantIdentifier(resolved.merchant ?? candidate.merchant).normalizedIdentifier;
+        await this.upsertMerchantRuleInTx(tx, {
+          userId,
+          normalizedMerchant: merchantKey,
+          categoryId: resolved.categoryId,
+          categoryKind: resolved.categoryKind,
+          originalMerchantExample: resolved.merchant ?? candidate.merchant,
+        });
+      }
+
       await tx.auditLog.create({
         data: {
           userId,
@@ -866,13 +1433,14 @@ export class ImportsService {
           metadata: {
             original: {
               detectedKind: candidate.detectedKind,
+              detectedEventType: candidate.detectedEventType,
               amountPaise: paiseToString(candidate.amountPaise),
               occurredAt: candidate.occurredAt.toISOString(),
               merchant: candidate.merchant,
               referenceNumber: candidate.referenceNumber,
             },
             edited: {
-              eventType: resolved.eventType,
+              eventType: resolved.editedEventType,
               editedKind: resolved.ledgerKind,
               editedAmountPaise: paiseToString(resolved.amountPaise),
               editedOccurredAt: resolved.occurredAt.toISOString(),
@@ -921,7 +1489,17 @@ export class ImportsService {
           );
         }
 
-        const resolved = await this.resolveAndValidateCandidateEdit(tx, userId, candidate, input);
+        const resolved = await this.resolveAndValidateCandidateEdit(
+          tx,
+          userId,
+          candidate,
+          input,
+          false,
+        );
+        if (resolved.isStillUnknown || !resolved.ledgerKind) {
+          throw new ValidationError("Classify this UNKNOWN transaction before confirming.");
+        }
+
         const kind = resolved.ledgerKind;
         const entryIdempotencyKey = idempotencyKey ?? `import-cand:${candidate.id}`;
         let entry;
@@ -1279,6 +1857,7 @@ export class ImportsService {
             ...(resolved.hasCorrection
               ? {
                   editedKind: resolved.ledgerKind,
+                  editedEventType: resolved.editedEventType,
                   editedAmountPaise: resolved.amountPaise,
                   editedOccurredAt: resolved.occurredAt,
                   editedDescription: resolved.description,
@@ -1290,6 +1869,24 @@ export class ImportsService {
               : {}),
           },
         });
+
+        if (
+          input.learnCategoryRule !== false &&
+          resolved.categoryId &&
+          resolved.categoryKind &&
+          (input.categoryId !== undefined || resolved.hasCorrection)
+        ) {
+          const merchantKey =
+            candidate.normalizedMerchant ??
+            analyzeMerchantIdentifier(resolved.merchant ?? candidate.merchant).normalizedIdentifier;
+          await this.upsertMerchantRuleInTx(tx, {
+            userId,
+            normalizedMerchant: merchantKey,
+            categoryId: resolved.categoryId,
+            categoryKind: resolved.categoryKind,
+            originalMerchantExample: resolved.merchant ?? candidate.merchant,
+          });
+        }
 
         await tx.auditLog.create({
           data: {
@@ -1304,6 +1901,7 @@ export class ImportsService {
               userCorrected: updated.userCorrected,
               original: {
                 detectedKind: candidate.detectedKind,
+                detectedEventType: candidate.detectedEventType,
                 amountPaise: paiseToString(candidate.amountPaise),
                 occurredAt: candidate.occurredAt.toISOString(),
                 merchant: candidate.merchant,
@@ -1312,7 +1910,7 @@ export class ImportsService {
               ...(updated.userCorrected
                 ? {
                     edited: {
-                      eventType: resolved.eventType,
+                      eventType: resolved.editedEventType,
                       editedKind: resolved.ledgerKind,
                       editedAmountPaise: paiseToString(resolved.amountPaise),
                       editedOccurredAt: resolved.occurredAt.toISOString(),
@@ -1414,6 +2012,320 @@ export class ImportsService {
       });
 
       return serializeCandidate(updated);
+    });
+  }
+
+  async purgePendingCandidates(
+    userId: string,
+    input: PurgePendingCandidatesInput,
+  ): Promise<{ deletedCount: number }> {
+    return this.prisma.$transaction(async (tx) => {
+      const statuses: ImportCandidateStatus[] = input.statuses ?? [
+        "PENDING",
+        "NEEDS_REVIEW",
+        "POSSIBLE_DUPLICATE",
+        "DUPLICATE_EXACT",
+        "REJECTED",
+      ];
+
+      const cutoffDate =
+        input.olderThanDays !== undefined
+          ? new Date(Date.now() - input.olderThanDays * 24 * 60 * 60 * 1000)
+          : undefined;
+
+      const targetWhere: Prisma.ImportCandidateWhereInput = {
+        userId,
+        status: { in: statuses },
+        ...(input.batchId ? { batchId: input.batchId } : {}),
+        ...(cutoffDate ? { createdAt: { lte: cutoffDate } } : {}),
+      };
+
+      const targets = await tx.importCandidate.findMany({
+        where: targetWhere,
+        select: { id: true },
+      });
+
+      if (targets.length === 0) {
+        return { deletedCount: 0 };
+      }
+
+      const targetIds = targets.map((t) => t.id);
+
+      // Lock candidates and decouple any DiscoveredCardCandidate.sourceCandidateId safely (ON DELETE RESTRICT)
+      await tx.$queryRaw`
+        SELECT id FROM "ImportCandidate"
+        WHERE "userId" = ${userId}::uuid
+          AND id = ANY(${targetIds}::uuid[])
+          AND status NOT IN ('POSTED', 'MERGED')
+        FOR UPDATE
+      `;
+
+      await tx.discoveredCardCandidate.updateMany({
+        where: { userId, sourceCandidateId: { in: targetIds } },
+        data: { sourceCandidateId: null },
+      });
+
+      const deleted = await tx.importCandidate.deleteMany({
+        where: {
+          userId,
+          id: { in: targetIds },
+          status: { in: statuses },
+        },
+      });
+
+      await tx.auditLog.create({
+        data: {
+          userId,
+          action: "IMPORT_PENDING_PURGED",
+          entityType: "ImportCandidate",
+          entityId: input.batchId ?? userId,
+          metadata: {
+            deletedCount: deleted.count,
+            statuses,
+          },
+        },
+      });
+
+      return { deletedCount: deleted.count };
+    });
+  }
+
+  async listDiscoveredCards(userId: string, query: ListDiscoveredCardsQuery) {
+    const result = await this.repo.listDiscoveredCards(userId, query);
+    return {
+      items: result.items.map(serializeDiscoveredCard),
+      pagination: { page: query.page, limit: query.limit, total: result.total },
+    };
+  }
+
+  async approveDiscoveredCard(
+    userId: string,
+    discoveredCardId: string,
+    input: ApproveDiscoveredCardInput,
+    idempotencyKey?: string,
+  ) {
+    if (!this.creditCardsService) {
+      throw new ValidationError("CreditCardsService is required to approve discovered cards.");
+    }
+    const ccService = this.creditCardsService;
+
+    const res = await this.ledgerService.runIdempotent({
+      userId,
+      idempotencyKey,
+      method: "POST",
+      path: `/api/v1/imports/discovered-cards/${discoveredCardId}/approve`,
+      requestBody: input,
+      execute: async (tx) => {
+        const discovered = await this.repo.lockDiscoveredCardForUpdate(
+          tx,
+          userId,
+          discoveredCardId,
+        );
+        if (!discovered) {
+          throw new NotFoundError("Discovered card candidate not found.");
+        }
+        if (discovered.status !== "PENDING") {
+          throw new ConflictError(
+            "DISCOVERED_CARD_ALREADY_RESOLVED",
+            `Discovered card candidate is already ${discovered.status}.`,
+          );
+        }
+
+        const issuerBank = input.issuerBank ?? discovered.issuerBank;
+        const cardName = input.cardName ?? discovered.cardProductName ?? `${issuerBank} Card`;
+        const last4 = input.last4 ?? discovered.last4;
+
+        const created = await ccService.createCardInTx(
+          tx,
+          userId,
+          {
+            issuerBank,
+            cardName,
+            displayName: input.displayName ?? null,
+            last4,
+            network: input.network,
+            colorHex: input.colorHex,
+            creditLimitPaise: input.creditLimitPaise,
+            statementCycleDay: input.statementCycleDay,
+            gracePeriodDays: input.gracePeriodDays,
+            minDuePercentBps: input.minDuePercentBps,
+            minDueFloorPaise: input.minDueFloorPaise,
+            openingDate: input.openingDate,
+            openingBalancePaise: input.openingBalancePaise,
+          },
+          idempotencyKey,
+        );
+
+        const updatedDisc = await tx.discoveredCardCandidate.update({
+          where: { id: discovered.id },
+          data: {
+            status: "APPROVED",
+            matchedCreditCardId: created.card.id,
+          },
+        });
+
+        await tx.importCandidate.updateMany({
+          where: {
+            userId,
+            status: { in: ["PENDING", "NEEDS_REVIEW", "POSSIBLE_DUPLICATE"] },
+            matchedCreditCardId: null,
+            OR: [{ discoveredCardId: discovered.id }, { accountLast4: last4 }],
+            detectedEventType: { in: ["CREDIT_CARD_PURCHASE", "CREDIT_CARD_REPAYMENT"] },
+          },
+          data: {
+            matchedCreditCardId: created.card.id,
+            discoveredCardId: updatedDisc.id,
+          },
+        });
+
+        await tx.auditLog.create({
+          data: {
+            userId,
+            action: "DISCOVERED_CARD_APPROVED",
+            entityType: "DiscoveredCardCandidate",
+            entityId: updatedDisc.id,
+            metadata: { creditCardId: created.card.id, last4 },
+          },
+        });
+
+        return {
+          statusCode: 201,
+          journalEntryId: created.openingEntryId,
+          payload: {
+            discoveredCard: serializeDiscoveredCard(updatedDisc),
+            creditCard: created.card,
+          },
+        };
+      },
+    });
+
+    return { ...res.payload, replayed: res.replayed };
+  }
+
+  async linkDiscoveredCard(
+    userId: string,
+    discoveredCardId: string,
+    input: LinkDiscoveredCardInput,
+  ) {
+    return this.prisma.$transaction(async (tx) => {
+      const discovered = await this.repo.lockDiscoveredCardForUpdate(tx, userId, discoveredCardId);
+      if (!discovered) {
+        throw new NotFoundError("Discovered card candidate not found.");
+      }
+      if (discovered.status !== "PENDING") {
+        throw new ConflictError(
+          "DISCOVERED_CARD_ALREADY_RESOLVED",
+          `Discovered card candidate is already ${discovered.status}.`,
+        );
+      }
+
+      const card = await tx.creditCard.findFirst({
+        where: { id: input.creditCardId, userId },
+        select: { id: true, isArchived: true },
+      });
+      if (!card) throw new NotFoundError("Credit card not found.");
+      if (card.isArchived) {
+        throw new ConflictError("ACCOUNT_ARCHIVED", "Archived credit card cannot be linked.");
+      }
+
+      const updated = await tx.discoveredCardCandidate.update({
+        where: { id: discovered.id },
+        data: {
+          status: "MERGED",
+          matchedCreditCardId: card.id,
+        },
+      });
+
+      await tx.importCandidate.updateMany({
+        where: {
+          userId,
+          discoveredCardId: discovered.id,
+          status: { in: ["PENDING", "NEEDS_REVIEW", "POSSIBLE_DUPLICATE"] },
+          matchedCreditCardId: null,
+        },
+        data: { matchedCreditCardId: card.id },
+      });
+
+      await tx.auditLog.create({
+        data: {
+          userId,
+          action: "DISCOVERED_CARD_LINKED",
+          entityType: "DiscoveredCardCandidate",
+          entityId: updated.id,
+          metadata: { creditCardId: card.id },
+        },
+      });
+
+      return serializeDiscoveredCard(updated);
+    });
+  }
+
+  async ignoreDiscoveredCard(userId: string, discoveredCardId: string) {
+    return this.prisma.$transaction(async (tx) => {
+      const discovered = await this.repo.lockDiscoveredCardForUpdate(tx, userId, discoveredCardId);
+      if (!discovered) {
+        throw new NotFoundError("Discovered card candidate not found.");
+      }
+      if (discovered.status === "APPROVED" || discovered.status === "MERGED") {
+        throw new ConflictError(
+          "DISCOVERED_CARD_ALREADY_RESOLVED",
+          `Cannot ignore a discovered card that is already ${discovered.status}.`,
+        );
+      }
+
+      const updated = await tx.discoveredCardCandidate.update({
+        where: { id: discovered.id },
+        data: { status: "IGNORED" },
+      });
+
+      await tx.auditLog.create({
+        data: {
+          userId,
+          action: "DISCOVERED_CARD_IGNORED",
+          entityType: "DiscoveredCardCandidate",
+          entityId: updated.id,
+        },
+      });
+
+      return serializeDiscoveredCard(updated);
+    });
+  }
+
+  async listCategoryRules(userId: string, query: ListCategoryRulesQuery) {
+    const result = await this.repo.listCategoryRules(userId, query);
+    return {
+      items: result.items.map(serializeCategoryRule),
+      pagination: { page: query.page, limit: query.limit, total: result.total },
+    };
+  }
+
+  async deleteCategoryRule(userId: string, ruleId: string): Promise<{ deleted: true }> {
+    return this.prisma.$transaction(async (tx) => {
+      const rule = await tx.merchantCategoryRule.findFirst({
+        where: { id: ruleId, userId },
+      });
+      if (!rule) {
+        throw new NotFoundError("Merchant category rule not found.");
+      }
+
+      await tx.merchantCategoryRule.delete({
+        where: { id: rule.id },
+      });
+
+      await tx.auditLog.create({
+        data: {
+          userId,
+          action: "MERCHANT_RULE_DELETED",
+          entityType: "MerchantCategoryRule",
+          entityId: rule.id,
+          metadata: {
+            normalizedMerchant: rule.normalizedMerchant,
+            categoryKind: rule.categoryKind,
+          },
+        },
+      });
+
+      return { deleted: true as const };
     });
   }
 }
